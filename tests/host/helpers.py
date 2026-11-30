@@ -6,6 +6,9 @@ import subprocess
 import sys
 
 
+from common.limits import load
+
+
 TRUSTED_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -30,13 +33,16 @@ def commit(directory, filename, content):
 
 
 def review_cli_args(*, engine, checkout, context, events, instructions, config,
-                    image="unused", proxy_image="unused"):
+                    image="unused", proxy_image="unused", reference_material=None):
     """Build an explicit module invocation using trusted external review inputs."""
-    return [
+    arguments = [
         sys.executable, "-m", "host.run", "--engine", str(engine), "--image", image,
         "--proxy-image", proxy_image, "--checkout", str(checkout), "--context", str(context),
         "--events", str(events), "--instructions", str(instructions), "--config", str(config),
     ]
+    if reference_material is not None:
+        arguments.extend(["--references", str(reference_material)])
+    return arguments
 
 
 def completed_progress_scan(runner, path, content, *, private_values=()):
@@ -46,5 +52,6 @@ def completed_progress_scan(runner, path, content, *, private_values=()):
         os.write(output.fileno(), content)
         stopped = runner.threading.Event()
         stopped.set()
-        runner._report_progress(output, stopped, runner.time.monotonic(), diagnostic, private_values)
+        runner._report_progress(output, stopped, runner.time.monotonic(),
+                                load()["progress_report_seconds"], diagnostic, private_values)
     return diagnostic

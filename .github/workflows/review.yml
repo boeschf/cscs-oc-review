@@ -3,12 +3,8 @@ name: CSCS review
 on:
   workflow_call:
     inputs:
-      allow-web:
-        description: Allow web search and fetch tools to send queries outside CSCS
-        default: false
-        type: boolean
-      review-instructions-path:
-        description: Default-branch instruction file; empty discovers optional .github/cscs-review.md
+      config-path:
+        description: Default-branch YAML; empty discovers optional .github/cscs-review.yml
         default: ''
         type: string
     secrets:
@@ -77,7 +73,6 @@ jobs:
     # A relative reference keeps this worker at the entry workflow's release commit.
     uses: ./.github/workflows/review-worker.yml
     with:
-      allow-web: ${{ inputs.allow-web }}
-      review-instructions-path: ${{ inputs.review-instructions-path }}
+      config-path: ${{ inputs.config-path }}
     secrets:
       CSCS_INFERENCE_KEY: ${{ secrets.CSCS_INFERENCE_KEY }}

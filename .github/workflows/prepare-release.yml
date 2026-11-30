@@ -22,7 +22,7 @@ jobs:
       actions: read
     steps:
       - name: Checkout exact release source
-        # Read VERSION and generate callers from the dispatch commit, even if the branch advances.
+        # Read VERSION and generate the caller from the dispatch commit, even if the branch advances.
         # Do not leave the checkout token in the repository's Git configuration.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -33,9 +33,9 @@ jobs:
         # Share Python, uv, and checksum-verified actionlint with checks.yml.
         uses: ./.github/actions/setup-validation-tools
 
-      - name: Check version and existing CI, then generate both callers
+      - name: Check version and existing CI, then generate the caller
         # Reject reused versions and require successful upstream push CI for this exact SHA.
-        # Generate web-disabled and web-enabled callers with the same immutable source pin.
+        # Generate one generic caller with the immutable source pin and default config discovery.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -46,15 +46,15 @@ jobs:
             --ref "$GITHUB_REF" \
             --output "$RUNNER_TEMP/release"
 
-      - name: Validate the generated callers
-        # Lint both generated caller workflows before uploading them as release assets.
+      - name: Validate the generated caller
+        # Lint the generated caller workflow before uploading it as a release asset.
         # Source tests already passed in checks.yml for this exact commit and are not repeated here.
         run: |
-          actionlint "$RUNNER_TEMP/release/cscs-review.yml" "$RUNNER_TEMP/release/cscs-review-web.yml"
+          actionlint "$RUNNER_TEMP/release/cscs-review.yml"
 
-      - name: Create the draft release and upload callers
+      - name: Create the draft release and upload the caller
         # Recheck the version, reserve its tag at the captured SHA, and create a draft.
-        # Upload the validated files unchanged; publication remains a maintainer action.
+        # Upload the validated file unchanged; publication remains a maintainer action.
         # Failures leave the tag, draft, or partial uploads for manual inspection.
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,6 +63,6 @@ jobs:
           url="$(uv run --with-requirements tools/requirements.txt python -m tools.release create --output "$RUNNER_TEMP/release")"
           {
             printf '## Draft release\n\n[Review the draft](%s)\n\n' "$url"
-            printf 'Both validated callers are attached as release assets. Review the assets and change summary, then publish and mark the release as latest.\n'
+            printf 'The validated generic caller is attached as a release asset. Review the asset and change summary, then publish and mark the release as latest.\n'
             printf 'No release was published and no inference request was made by this workflow.\n'
           } >> "$GITHUB_STEP_SUMMARY"

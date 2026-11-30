@@ -5,12 +5,8 @@ name: Internal review worker
 on:
   workflow_call:
     inputs:
-      allow-web:
-        description: Allow web search and fetch tools to send queries outside CSCS
-        default: false
-        type: boolean
-      review-instructions-path:
-        description: Default-branch instruction file; empty discovers optional .github/cscs-review.md
+      config-path:
+        description: Default-branch YAML; empty discovers optional .github/cscs-review.yml
         default: ''
         type: string
     secrets:
@@ -60,7 +56,8 @@ jobs:
   review:
     needs: acknowledge
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Outer CI ceiling; tests check it against the runtime and cleanup budgets in config/limits.json.
+    timeout-minutes: 35
     permissions:
       contents: read
       pull-requests: read
@@ -83,8 +80,8 @@ jobs:
           path: reviewer-source
           persist-credentials: false
 
-      # These files supply instructions only; no consumer scripts are executed on the host.
-      - name: Checkout consumer default-branch instructions
+      # Read consumer configuration and instructions as data; do not execute consumer scripts.
+      - name: Checkout consumer default-branch settings
         uses: *checkout_action
         with:
           repository: ${{ github.repository }}
@@ -111,6 +108,12 @@ jobs:
             --output "$RUNNER_TEMP/opencode-review/input" \
             --github-output "$GITHUB_OUTPUT"
 
+      # Reuse the pinned Python/uv setup; review preparation does not need actionlint.
+      - name: Set up review preparation tools
+        uses: ./reviewer-source/.github/actions/setup-validation-tools
+        with:
+          install-actionlint: 'false'
+
       # Fetch the API-validated head SHA and full history from the consumer repository.
       # Treat PR files as data; never execute helpers from this checkout.
       - name: Checkout validated PR head as data
@@ -124,45 +127,21 @@ jobs:
           submodules: false
           lfs: false
 
-      # The merge-base comparison uses API-selected SHAs, not default-branch names.
-      # Hooks, external diff drivers, and text converters are disabled by the helper.
-      - name: Render review context without executing PR code
+      # Validate default-branch settings once, then prepare one fresh input tree.
+      # References receive no credentials; GH_TOKEN is only for a missing PR base fetch.
+      - name: Prepare review inputs without executing consumer code
         working-directory: reviewer-source
         env:
           GH_TOKEN: ${{ github.token }}
+          REVIEW_CONFIG_PATH: ${{ inputs.config-path }}
         run: |
           set -euo pipefail
-          python3 -m host.context render \
-            --metadata "$RUNNER_TEMP/opencode-review/input/metadata.json" \
+          uv run --with-requirements tools/requirements.txt python -m host.context inputs \
+            --default-checkout "$GITHUB_WORKSPACE/repository-default" \
             --checkout "$GITHUB_WORKSPACE/pr-source" \
-            --output "$RUNNER_TEMP/opencode-review/input/context.md"
-
-      # Combine optional AGENTS.md with the discovered or explicitly selected review instructions.
-      # Read only the consumer default branch; validate all files before creating the staged bundle.
-      - name: Stage trusted project instructions
-        working-directory: reviewer-source
-        env:
-          REVIEW_INSTRUCTIONS_PATH: ${{ inputs.review-instructions-path }}
-        run: |
-          set -euo pipefail
-          python3 -m host.context instructions \
-            --checkout "$GITHUB_WORKSPACE/repository-default" \
-            --review-instructions-path="$REVIEW_INSTRUCTIONS_PATH" \
-            --output "$RUNNER_TEMP/opencode-review/trusted/AGENTS.md"
-
-      # Web tools are opt-in because their queries can disclose private source details.
-      # Disabling web tools does not restrict shell network access.
-      # Write configuration under RUNNER_TEMP; leave the checked-out shared configuration unchanged.
-      - name: Stage shared runtime configuration
-        working-directory: reviewer-source
-        env:
-          ALLOW_WEB: ${{ inputs.allow-web }}
-        run: |
-          set -euo pipefail
-          python3 -m host.runtime_config \
-            --source config \
-            --target "$RUNNER_TEMP/opencode-review/trusted/config" \
-            --allow-web "$ALLOW_WEB"
+            --metadata "$RUNNER_TEMP/opencode-review/input/metadata.json" \
+            --config-path="$REVIEW_CONFIG_PATH" \
+            --output "$RUNNER_TEMP/opencode-review/prepared"
 
       # Pull both digest-pinned public images before the secret-bearing step, without registry credentials.
       - name: Pull trusted prebuilt reviewer and credential proxy images
@@ -186,10 +165,11 @@ jobs:
             --engine docker \
             --image "$OPENCODE_REVIEW_IMAGE" \
             --proxy-image "$CREDENTIAL_PROXY_IMAGE" \
-            --instructions "$RUNNER_TEMP/opencode-review/trusted/AGENTS.md" \
-            --config "$RUNNER_TEMP/opencode-review/trusted/config" \
+            --instructions "$RUNNER_TEMP/opencode-review/prepared/AGENTS.md" \
+            --config "$RUNNER_TEMP/opencode-review/prepared/config" \
             --checkout "$GITHUB_WORKSPACE/pr-source" \
-            --context "$RUNNER_TEMP/opencode-review/input/context.md" \
+            --context "$RUNNER_TEMP/opencode-review/prepared/context.md" \
+            --references "$RUNNER_TEMP/opencode-review/prepared/reference-material" \
             --events "$RUNNER_TEMP/opencode-review/model-output/events.jsonl"
 
       # Only a completed final response is publishable; inspection notes and reasoning are excluded.

@@ -12,7 +12,8 @@ import uuid
 
 import pytest
 
-from host import credential_proxy, extract
+from common.limits import load
+from host import credential_proxy, extract, runtime_config
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -119,6 +120,7 @@ def test_proxy_authentication_routes_streaming_and_large_requests(runtime, tmp_p
     proxy = credential_proxy.CredentialProxy(
         runtime["engine"], runtime["proxy_image"], uuid.uuid4().hex, tmp_path,
         runtime["policy"], _CANARY, time.monotonic() + 30,
+        command_timeout=30,
     )
     try:
         proxy.start()
@@ -231,22 +233,25 @@ async function providerLog() {
 
 
 def test_review_phases_use_proxy_without_exposing_credentials(
-        runtime, runner, review_inputs, config_factory, monkeypatch):
-    """Exercise both review phases while proving credential separation and readonly source access."""
+        runtime, runner, review_inputs, reference_material, config_factory, monkeypatch):
+    """Exercise both phases, credential separation, reference reads, and read-only mounts."""
     checkout = review_inputs["checkout"]
-    config = config_factory(
+    source = config_factory(
         name="config", opencode=(ROOT / "config/opencode.json").read_bytes(),
         policy=runtime["policy"],
         limits={"inspection_seconds": 20, "finalization_seconds": 10,
                 "execution_overhead_seconds": 15, "termination_grace_seconds": 1},
     )
+    config = source.parent / "staged-config"
+    runtime_config.stage(source, config, allow_web=False, timing=load(source / "limits.json"),
+                         reference_paths=("/references/fixture",))
     context = review_inputs["context"]
     context.write_text("Review the single app.py file in this fixture PR.\n")
     events = review_inputs["events"]
     monkeypatch.setenv("CSCS_INFERENCE_KEY", _CANARY)
     monkeypatch.setenv("GITHUB_TOKEN", "fixture-host-github-token")
     runner.run_review(engine=runtime["engine"], image=runtime["image"],
-                      proxy_image=runtime["proxy_image"],
+                      proxy_image=runtime["proxy_image"], reference_material=reference_material,
                       **(review_inputs | {"config_dir": config}))
     with events.open() as lines:
         review = extract.extract_review(lines)
@@ -259,14 +264,18 @@ def test_review_phases_use_proxy_without_exposing_credentials(
     inspection = [request for request in requests if not request.get("final")]
     assert inspection[0]["max_tokens"] == 16384 and inspection[0]["reasoning_effort"] == "high"
     messages = json.dumps(final[-1]["messages"])
+    assert "Supplied reference schema." in messages
+    assert "untrusted-reference-instruction-marker" not in messages
     # Parse the probe result from tool output; the source stays immutable even with a shell.
     match = re.search(r"PROXY_BOUNDARY:([A-Za-z0-9+/]+=*)", messages)
     assert match, messages
     boundary = json.loads(base64.b64decode(match[1]))
     assert boundary == {"realKeyPresent": False, "githubTokenPresent": False,
                         "proxyTokenPresent": True, "proxyConfigVisible": False,
-                        "sourceWritable": False, "uid": 1000}
+                        "referenceGitVisible": False, "referenceMetadataVisible": False,
+                        "sourceWritable": False, "referenceWritable": False, "uid": 1000}
     assert (checkout / "app.py").read_text() == "important source\n"
+    assert (reference_material / "files/fixture/schema.txt").read_text() == "Supplied reference schema.\n"
     proxy = runtime["proxies"][0]
     for arguments in (["ps", "--all", "--quiet"], ["network", "ls", "--quiet"]):
         remaining = subprocess.run([runtime["engine"], *arguments, "--filter", f"label={proxy.label}"],

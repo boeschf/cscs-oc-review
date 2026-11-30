@@ -23,17 +23,14 @@ RELEASE_ID = 123
 
 def caller_bytes(revision=RELEASE_SHA, version="1.2.3", **kwargs):
     """Render the actual release caller rather than a hand-written substitute."""
-    return caller.workflow(
-        revision, allow_web=True, release_version=version, **kwargs).encode()
+    return caller.workflow(revision, release_version=version, **kwargs).encode()
 
 
 MALFORMED_CALLERS = (
     b"", b"not: [valid yaml", b"{}\n", b"\xff\xfe",
-    caller.workflow(RELEASE_SHA, release_version="1.2.3").encode(),
     caller_bytes().replace(b"eth-cscs/cscs-oc-review/", b"contributor/fork/"),
-    caller_bytes().replace(b"allow-web: true", b"allow-web: false"),
-    caller_bytes().replace(b"allow-web: true", b"allow-web: true\n      extra: enabled"),
-    caller_bytes(review_instructions_path="custom.md"),
+    caller_bytes().replace(b"    uses:", b"    with:\n      unexpected: true\n    uses:"),
+    caller_bytes(config_path="custom.yml"),
     caller_bytes().replace(b"    secrets:\n", b"    secrets:\n      OTHER: ${{ secrets.OTHER }}\n"),
 )
 
@@ -63,7 +60,10 @@ class GitHub(RecordedGitHub):
         self.asset = caller_bytes(version=version)
         self.download_error = None
         self.add_commit(OLDER_SHA, {"VERSION": b"1.2.2\n"})
-        released = {"VERSION": (version + "\n").encode(), "README.md": b"released\n"}
+        released = {
+            "VERSION": (version + "\n").encode(), "README.md": b"released\n",
+            ".github/cscs-review.yml": b"allow-web: true\ninstructions-path: rules/review.md\n",
+        }
         self.add_commit(RELEASE_SHA, released, [OLDER_SHA])
         current = dict(released, **{"README.md": b"default branch advanced\n"})
         self.add_commit(DEFAULT_SHA, current, [RELEASE_SHA])
@@ -365,7 +365,7 @@ def test_release_must_be_an_ancestor_of_the_current_default_branch():
 
 
 @pytest.mark.parametrize("asset", (*MALFORMED_CALLERS, caller_bytes(OLDER_SHA)))
-def test_missing_malformed_or_mismatched_released_web_caller_blocks_writes(asset):
+def test_missing_malformed_or_mismatched_released_caller_blocks_writes(asset):
     """Validate release assets before creating any branch, blob, tree, commit, or PR."""
     api = GitHub()
     api.asset = asset
@@ -609,3 +609,50 @@ def test_cyclic_annotated_tag_fails_without_creating_git_objects():
         prepare(api)
 
     assert not api.writes
+
+
+@pytest.mark.parametrize("orphan", [False, True])
+def test_identical_installed_caller_only_updates_version(orphan):
+    """Avoid caller blobs and recover VERSION-only orphans without rewriting them."""
+    api = GitHub()
+    api.set_file(DEFAULT_SHA, CALLER_PATH, api.asset)
+    head = api.orphan() if orphan else None
+    assert_result(prepare(api), api, "created")
+    if orphan:
+        assert api.refs["heads/" + api.branch] == head
+        assert [path for path, _ in api.writes] == [BASE + "/pulls"]
+    else:
+        blobs = [payload for path, payload in api.writes if path == BASE + "/git/blobs"]
+        assert len(blobs) == 1
+        assert base64.b64decode(blobs[0]["content"]) == b"1.2.4\n"
+        tree, = [payload for path, payload in api.writes if path == BASE + "/git/trees"]
+        assert [entry["path"] for entry in tree["tree"]] == ["VERSION"]
+
+
+def test_main_binds_one_timing_snapshot(monkeypatch):
+    """Bind API and public download callbacks from the same explicit timing."""
+    loads = []
+    calls = []
+
+    def load():
+        loads.append(True)
+        return {"github_request_seconds": 17}
+
+    def api(path, *, timeout):
+        calls.append(("api", path, timeout))
+
+    def download(tag, *, timeout):
+        calls.append(("download", tag, timeout))
+
+    def prepare(repository, release_id, *, api, download):
+        api("/test")
+        download("v1.2.3")
+        return {"tag": "v1.2.3", "state": "created", "url": "https://example.invalid/pr"}
+
+    monkeypatch.setattr(post_release.limits, "load", load)
+    monkeypatch.setattr(post_release, "github_api", api)
+    monkeypatch.setattr(post_release, "download_caller", download)
+    monkeypatch.setattr(post_release, "prepare", prepare)
+    post_release.main(["--repository", REPOSITORY, "--release-id", str(RELEASE_ID)])
+    assert loads == [True]
+    assert calls == [("api", "/test", 17), ("download", "v1.2.3", 17)]

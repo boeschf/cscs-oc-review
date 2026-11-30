@@ -17,20 +17,22 @@ def text(value, message="final", session="parent", part_id="text", **changes):
     return event("text", message, session, id=part_id, text=value, time={"end": 1}, **changes)
 
 
-def phase(name, state, session="parent"):
-    """Encode one runner-owned phase transition for a specified parent session."""
-    return json.dumps({"type": "review_phase", "phase": name, "state": state, "sessionID": session})
+def phase(name, state, session="parent", **fields):
+    """Encode a runner-owned phase transition with optional interruption metadata."""
+    return json.dumps({"type": "review_phase", "phase": name, "state": state,
+                       "sessionID": session, **fields})
 
 
-def inspection():
-    """Build a successful inspection containing notes that must stay private."""
+def inspection(*, incomplete=None):
+    """Build successful inspection events, optionally marking the phase as interrupted."""
+    marker = {} if incomplete is None else {"incomplete": incomplete}
     return [phase("inspection", "start"), text("Private inspection notes", "inspection"),
-            event("tool_use", "inspection"), phase("inspection", "end")]
+            event("tool_use", "inspection"), phase("inspection", "end", **marker)]
 
 
-def review(final):
-    """Wrap final-phase events in a complete successful inspection and final lifecycle."""
-    return [*inspection(), phase("final", "start"), *final, phase("final", "end")]
+def review(final, *, incomplete=None):
+    """Wrap final events in a completed lifecycle with optional interrupted inspection."""
+    return [*inspection(incomplete=incomplete), phase("final", "start"), *final, phase("final", "end")]
 
 
 def test_only_explicit_final_parent_response_is_published():
@@ -126,8 +128,14 @@ def test_missing_reordered_or_mismatched_phases_are_rejected(lines):
         extract.extract_review(lines)
 
 
+@pytest.mark.parametrize("incomplete", [None, True], ids=["complete", "interrupted"])
 @pytest.mark.parametrize("suffix", [
     [event("tool_use"), text("A later response must not hide the tool attempt", "later"),
+     event("step_finish", message="later", reason="stop")],
+    [event("tool_use", session="child-session")],
+    [event("step_finish", reason="length"), text("Later text", message="later"),
+     event("step_finish", message="later", reason="stop")],
+    [event("step_finish", reason="error"), text("Later text", message="later"),
      event("step_finish", message="later", reason="stop")],
     [event("step_finish", reason="length")],
     [event("step_finish", reason="error")],
@@ -136,13 +144,13 @@ def test_missing_reordered_or_mismatched_phases_are_rejected(lines):
     [event("step_finish")],
     [json.dumps({"type": "error", "error": {"message": "provider failed"}})],
 ])
-def test_partial_or_tool_using_final_responses_are_not_published(suffix):
+def test_partial_or_tool_using_final_responses_are_not_published(suffix, incomplete):
     """Reject final-phase tools, provider errors, and unsuccessful completion reasons."""
     with pytest.raises(ValueError):
         extract.extract_review(review([
             event("step_start"), text("Intermediate text"), *suffix,
             event("step_finish", reason="stop"),
-        ]))
+        ], incomplete=incomplete))
 
 
 def test_inspection_error_cannot_be_hidden_by_a_final_response():
@@ -153,6 +161,7 @@ def test_inspection_error_cannot_be_hidden_by_a_final_response():
         extract.extract_review(lines)
 
 
+@pytest.mark.parametrize("incomplete", [None, True], ids=["complete", "interrupted"])
 @pytest.mark.parametrize("final", [
     [event("step_finish", reason="stop")],
     [text("  "), event("step_finish", reason="stop")],
@@ -163,10 +172,10 @@ def test_inspection_error_cannot_be_hidden_by_a_final_response():
     [event("text", id="part", text="Incomplete", time={"start": 1}),
      event("step_finish", reason="stop")],
 ])
-def test_empty_corrupt_and_incomplete_final_output_is_rejected(final):
+def test_empty_corrupt_and_incomplete_final_output_is_rejected(final, incomplete):
     """Reject malformed events, unfinished text parts, and empty final responses."""
     with pytest.raises(ValueError):
-        extract.extract_review(review(final))
+        extract.extract_review(review(final, incomplete=incomplete))
 
 
 def test_failed_extraction_preserves_existing_output(tmp_path):
@@ -195,22 +204,13 @@ def test_cli_cannot_overwrite_event_stream(tmp_path):
     assert events.read_text() == original
 
 
-def incomplete_review(final):
-    """Mark only inspection end as interrupted while leaving final events unchanged."""
-    lines = review(final)
-    marker = json.loads(lines[3])
-    marker["incomplete"] = True
-    lines[3] = json.dumps(marker)
-    return lines
-
-
 @pytest.mark.parametrize("finish", [None, "stop"])
 def test_interrupted_inspection_qualifies_completed_final_review(finish):
     """Require the exact consumer warning before findings from interrupted inspection."""
     final = [text("## Findings\n\n- Boundary bug.")]
     if finish is not None:
         final.append(event("step_finish", reason=finish))
-    result = extract.extract_review(incomplete_review(final))
+    result = extract.extract_review(review(final, incomplete=True))
     assert result == (
         "> Inspection was interrupted. Findings cover only the code inspected; "
         "this is not a clean bill of health for the remaining changes.\n\n"
@@ -218,31 +218,12 @@ def test_interrupted_inspection_qualifies_completed_final_review(finish):
     )
 
 
-@pytest.mark.parametrize("final", [
-    [text("Truncated"), event("step_finish", reason="length")],
-    [text("Truncated"), event("step_finish", reason="length"), text("Later text", message="later"),
-     event("step_finish", message="later", reason="stop")],
-    [text("Failure"), event("step_finish", reason="error"), text("Later text", message="later"),
-     event("step_finish", message="later", reason="stop")],
-    [text("Review"), event("tool_use", session="child-session"), event("step_finish", reason="stop")],
-    [text("Review"), json.dumps({"type": "error", "error": {"message": "private failure"}}),
-     event("step_finish", reason="stop")],
-    [event("text", id="text", text="Partial", time={"start": 1}),
-     event("step_finish", reason="stop")],
-    [event("step_finish", reason="stop")],
-])
-def test_incomplete_inspection_never_relaxes_final_validation(final):
-    """Keep every final-response validation requirement after interrupted inspection."""
-    with pytest.raises(ValueError):
-        extract.extract_review(incomplete_review(final))
-
-
 def test_interrupted_inspection_with_unfinished_final_is_not_publishable():
     """Reject a missing successful final end even when final text has a stop marker."""
     with pytest.raises(ValueError):
-        extract.extract_review(incomplete_review([
+        extract.extract_review(review([
             text("Looks finished"), event("step_finish", reason="stop"),
-        ])[:-1])
+        ], incomplete=True)[:-1])
 
 
 @pytest.mark.parametrize(("marker_index", "value"), [
@@ -260,16 +241,13 @@ def test_incomplete_marker_is_only_boolean_inspection_end(marker_index, value):
 
 def test_false_incomplete_marker_does_not_qualify_complete_inspection():
     """Leave a complete review unqualified when the interruption marker is false."""
-    lines = incomplete_review([text("A review"), event("step_finish", reason="stop")])
-    marker = json.loads(lines[3])
-    marker["incomplete"] = False
-    lines[3] = json.dumps(marker)
+    lines = review([text("A review"), event("step_finish", reason="stop")], incomplete=False)
     assert extract.extract_review(lines) == "A review\n"
 
 
 def test_incomplete_marker_cannot_hide_inspection_error():
     """Keep an inspection error fatal despite an allowed interruption marker."""
-    lines = incomplete_review([text("A review"), event("step_finish", reason="stop")])
+    lines = review([text("A review"), event("step_finish", reason="stop")], incomplete=True)
     lines.insert(3, json.dumps({"type": "error"}))
     with pytest.raises(ValueError, match="reported an error"):
         extract.extract_review(lines)

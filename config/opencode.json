@@ -38,9 +38,7 @@
       "env": ["CSCS_REVIEW_PROXY_TOKEN"],
       "settings": {
         "baseURL": "{env:CSCS_REVIEW_PROXY_URL}",
-        "apiKey": "{env:CSCS_REVIEW_PROXY_TOKEN}",
-        "headerTimeout": 240000,
-        "chunkTimeout": 240000
+        "apiKey": "{env:CSCS_REVIEW_PROXY_TOKEN}"
       },
       "models": {
         "zai-org/GLM-5.3": {

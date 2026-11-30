@@ -6,6 +6,7 @@ import urllib.error
 import pytest
 
 
+from common.limits import load
 from host import context
 from tests.host.helpers import commit, git
 REPO = "eth-cscs/alps-extended-images"
@@ -186,7 +187,7 @@ def test_render_uses_merge_base_without_touching_worktree(history):
     before_config = (checkout / ".git/config").read_bytes()
     before_index = (checkout / ".git/index").read_bytes()
     before_branch = git(checkout, "symbolic-ref", "HEAD")
-    output = context.render(metadata, checkout)
+    output = context.render(metadata, checkout, git_timeout=10)
     assert common in output
     assert "+review this" in output
     assert "diff --git a/base-only.txt" not in output
@@ -199,6 +200,20 @@ def test_render_uses_merge_base_without_touching_worktree(history):
     assert git(checkout, "rev-parse", "HEAD") == metadata["head_sha"]
 
 
+def test_render_includes_supplied_reference_provenance(history, reference_material):
+    """Include verified reference metadata without copying snapshot instruction files or contents."""
+    checkout, metadata, _ = history
+    output = context.render(metadata, checkout, git_timeout=10, reference_entries=json.loads((reference_material / "metadata.json").read_text()))
+    assert "## Supplied reference material\n" in output
+    assert "https://example.org/team/reference.git" in output
+    assert "requested ref: main" in output
+    assert "verified commit: " + "a" * 40 in output
+    assert "/references/fixture" in output
+    assert "+review this" in output
+    assert "untrusted-reference-instruction-marker" not in output
+    assert "Supplied reference schema." not in output
+
+
 def test_deleted_fork_metadata_can_render_review_context(history):
     """Prepare a null fork repository and render the committed PR diff from validated SHAs."""
     checkout, metadata, _ = history
@@ -206,7 +221,7 @@ def test_deleted_fork_metadata_can_render_review_context(history):
     response["head"].update(sha=metadata["head_sha"], repo=None)
     response["base"]["sha"] = metadata["base_sha"]
     prepared = prepare(event("repository-writer"), response)
-    output = context.render(prepared, checkout)
+    output = context.render(prepared, checkout, git_timeout=10)
     assert prepared["head_repository"] is None
     assert "+review this" in output
 
@@ -216,7 +231,7 @@ def test_at_sign_branch_is_reviewed_by_commit(history):
     checkout, metadata, _ = history
     git(checkout, "checkout", "-b", "@")
     metadata["head_ref"] = git(checkout, "symbolic-ref", "--short", "HEAD")
-    assert "+review this" in context.render(metadata, checkout)
+    assert "+review this" in context.render(metadata, checkout, git_timeout=10)
 
 
 def test_render_disables_attribute_commands_and_hooks(history, tmp_path, monkeypatch):
@@ -235,7 +250,7 @@ def test_render_disables_attribute_commands_and_hooks(history, tmp_path, monkeyp
     git(checkout, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "config", "core.fsmonitor", "false")
     metadata["head_sha"] = commit(checkout, ".gitattributes", "*.txt diff=hostile\n")
     git(checkout, "config", "core.fsmonitor", str(executable))
-    output = context.render(metadata, checkout)
+    output = context.render(metadata, checkout, git_timeout=10)
     assert "+review this" in output
     assert not marker.exists()
 
@@ -245,12 +260,12 @@ def test_render_rejects_wrong_head_and_corrupt_metadata(history):
     checkout, metadata, _ = history
     wrong = dict(metadata, head_sha=BASE)
     with pytest.raises(ValueError, match="HEAD"):
-        context.render(wrong, checkout)
+        context.render(wrong, checkout, git_timeout=10)
     wrong = dict(metadata, base_repository="../../escape")
     with pytest.raises(ValueError, match="repository"):
-        context.render(wrong, checkout)
+        context.render(wrong, checkout, git_timeout=10)
     with pytest.raises(ValueError):
-        context.render(metadata, checkout / ".git")
+        context.render(metadata, checkout / ".git", git_timeout=10)
 
 
 def test_missing_base_fetch_does_not_persist_credentials(history, tmp_path, monkeypatch):
@@ -265,27 +280,13 @@ def test_missing_base_fetch_does_not_persist_credentials(history, tmp_path, monk
     before_config = (clone / ".git/config").read_bytes()
     before_head = git(clone, "rev-parse", "HEAD")
     monkeypatch.setenv("GH_TOKEN", "private-test-token")
-    output = context.render(metadata, clone)
+    output = context.render(metadata, clone, git_timeout=10)
     assert "+review this" in output
     assert "diff --git a/later-base.txt" not in output
     assert (clone / ".git/config").read_bytes() == before_config
     assert git(clone, "rev-parse", "HEAD") == before_head
     assert not (clone / ".git/FETCH_HEAD").exists()
     assert "private-test-token" not in output
-
-
-def test_cli_render_rejects_output_inside_checkout(history, tmp_path):
-    """Reject context output within the source checkout before creating a file."""
-    checkout, metadata, _ = history
-    metadata_path = tmp_path / "metadata.json"
-    metadata_path.write_text(json.dumps(metadata))
-    with pytest.raises(SystemExit) as error:
-        context.main(["render", "--metadata", str(metadata_path), "--checkout", str(checkout),
-                      "--output", str(checkout / "new-review.md")])
-    assert error.value.code == 1
-    assert not (checkout / "new-review.md").exists()
-
-
 
 
 def test_render_missing_base_requires_host_token(history, monkeypatch):
@@ -295,22 +296,8 @@ def test_render_missing_base_requires_host_token(history, monkeypatch):
     monkeypatch.delenv("GH_TOKEN", raising=False)
     before = (checkout / ".git/config").read_bytes()
     with pytest.raises(ValueError, match="GH_TOKEN"):
-        context.render(metadata, checkout)
+        context.render(metadata, checkout, git_timeout=10)
     assert (checkout / ".git/config").read_bytes() == before
-
-
-def test_cli_render_rejects_symlink_output_into_checkout(history, tmp_path):
-    """Resolve output aliases before enforcing the source-write boundary."""
-    checkout, metadata, _ = history
-    metadata_path = tmp_path / "metadata.json"
-    metadata_path.write_text(json.dumps(metadata))
-    link = tmp_path / "looks-private"
-    link.symlink_to(checkout, target_is_directory=True)
-    with pytest.raises(SystemExit) as error:
-        context.main(["render", "--metadata", str(metadata_path), "--checkout", str(checkout),
-                      "--output", str(link / "review.md")])
-    assert error.value.code == 1
-    assert not (checkout / "review.md").exists()
 
 
 @pytest.mark.parametrize("field,value", [
@@ -374,7 +361,7 @@ def test_render_preserves_attribution_and_historical_context_as_inert_json(histo
                                           "original_line": 1, "diff_hunk": "@@ old hunk",
                                           "created_at": None, "updated_at": None, "url": None}]}],
     }
-    output = context.render(metadata, checkout)
+    output = context.render(metadata, checkout, git_timeout=10)
     decoder = json.JSONDecoder()
     first_json = output[output.index("{"):]
     rendered_metadata, end = decoder.raw_decode(first_json)
@@ -420,7 +407,7 @@ def test_cli_prepare_outputs_only_validated_target(tmp_path, monkeypatch, head_r
     outputs = tmp_path / "github-output"
     destination = tmp_path / "prepared"
 
-    def api(path, payload=None):
+    def api(path, payload=None, *, timeout):
         """Serve an authorized PR and complete empty history for CLI preparation."""
         if path == f"/repos/{REPO}/collaborators/maintainer/permission":
             return {"permission": "write"}
@@ -446,7 +433,7 @@ def test_render_requires_history_in_prepared_metadata(history):
     checkout, metadata, _ = history
     del metadata["review_history"]
     with pytest.raises(KeyError, match="review_history"):
-        context.render(metadata, checkout)
+        context.render(metadata, checkout, git_timeout=10)
 
 
 @pytest.mark.parametrize("permission,authorized", [
@@ -465,7 +452,7 @@ def test_cli_authorization_uses_effective_access_not_custom_role_name(
     event_path.write_text(json.dumps(payload))
     output = tmp_path / "github-output"
 
-    def api(path):
+    def api(path, *, timeout):
         """Return the selected effective access beside an intentionally misleading role name."""
         assert path == f"/repos/{REPO}/collaborators/new-collaborator/permission"
         # The role's name is not an authorization decision.
@@ -485,7 +472,7 @@ def test_cli_authorization_does_not_grant_access_when_lookup_fails(tmp_path, mon
     event_path.write_text(json.dumps(payload))
     output = tmp_path / "github-output"
 
-    def api(path):
+    def api(path, *, timeout):
         """Raise the selected HTTP failure from the collaborator permission endpoint."""
         raise urllib.error.HTTPError("https://api.github.com" + path, status, "Unavailable", {}, None)
 
@@ -510,7 +497,7 @@ def test_write_access_revoked_after_gate_is_rechecked_before_preparation(tmp_pat
     output = tmp_path / "github-output"
     permission = "write"
 
-    def api(path):
+    def api(path, *, timeout):
         """Expose mutable effective access to model revocation between gate and preparation."""
         assert path == f"/repos/{REPO}/collaborators/maintainer/permission"
         return {"permission": permission}
@@ -521,7 +508,7 @@ def test_write_access_revoked_after_gate_is_rechecked_before_preparation(tmp_pat
     assert output.read_text() == "authorized=true\n"
     permission = "read"
     with pytest.raises(ValueError, match="write permission"):
-        context.prepare("issue_comment", payload, REPO)
+        context.prepare("issue_comment", payload, REPO, lambda path: api(path, timeout=10))
 
 
 @pytest.mark.parametrize("body", [
@@ -539,7 +526,7 @@ def test_cli_noncommands_skip_without_permission_lookup(tmp_path, monkeypatch, b
     event_path.write_text(json.dumps(payload))
     output = tmp_path / "github-output"
 
-    def forbidden_api(path):
+    def forbidden_api(path, *, timeout):
         """Fail if noncommand text causes a permission lookup."""
         pytest.fail("a noncommand reached the permission API")
 
@@ -547,6 +534,9 @@ def test_cli_noncommands_skip_without_permission_lookup(tmp_path, monkeypatch, b
     context.main(["authorize", "--event-name", "issue_comment", "--event-path", str(event_path),
                   "--repository", REPO, "--github-output", str(output)])
     assert output.read_text() == "authorized=false\n"
+
+
+GENERAL_SOURCES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instructions.md")
 
 
 @pytest.fixture
@@ -557,28 +547,23 @@ def instruction_paths(tmp_path):
     return checkout, tmp_path / "trusted" / "AGENTS.md"
 
 
-@pytest.mark.parametrize("options", [[], ["--review-instructions-path", ""]])
-def test_cli_instructions_missing_stages_empty_file(instruction_paths, capsys, options):
-    """Stage an empty bundle when optional default guidance sources are absent."""
+def test_stage_instructions_missing_stages_empty_file(instruction_paths):
+    """Stage an empty bundle when general guidance and explicit review instructions are absent."""
     checkout, output = instruction_paths
-    context.main(["instructions", "--checkout", str(checkout), "--output", str(output), *options])
+    context.stage_instructions(checkout, output)
     assert output.read_bytes() == b""
-    logs = capsys.readouterr().out
-    for relative in ("AGENTS.md", ".github/cscs-review.md"):
-        assert json.dumps(relative) in logs
-        assert not (checkout / relative).exists()
 
 
 @pytest.mark.parametrize("general,review", [(True, False), (False, True), (True, True)])
-def test_cli_instructions_bundles_available_default_sources(instruction_paths, general, review):
-    """Include each available default guidance source with its explicit provenance."""
+def test_stage_instructions_bundles_selected_sources(instruction_paths, general, review):
+    """Include discovered general guidance and explicitly configured review Markdown."""
     checkout, output = instruction_paths
     if general:
         (checkout / "AGENTS.md").write_text("General consumer guidance.\n", encoding="utf-8")
     if review:
         (checkout / ".github").mkdir()
         (checkout / ".github/cscs-review.md").write_text("Review consumer guidance.", encoding="utf-8")
-    context.main(["instructions", "--checkout", str(checkout), "--output", str(output)])
+    context.stage_instructions(checkout, output, instructions_path=".github/cscs-review.md" if review else "")
     bundle = output.read_text(encoding="utf-8")
     assert ("## General repository guidance" in bundle) == general
     assert ('Source: "AGENTS.md"' in bundle) == general
@@ -588,8 +573,8 @@ def test_cli_instructions_bundles_available_default_sources(instruction_paths, g
     assert ("Review consumer guidance." in bundle) == review
 
 
-def test_cli_instructions_override_replaces_default_not_general(instruction_paths, capsys):
-    """Select the literal escaped override while retaining general guidance and ignoring the default."""
+def test_stage_instructions_explicit_path_keeps_general_guidance(instruction_paths, capsys):
+    """Read the literal configured path and ignore an unselected conventional Markdown file."""
     checkout, output = instruction_paths
     relative = 'docs/review "literal" $(not-a-command).md'
     selected = checkout / relative
@@ -597,10 +582,9 @@ def test_cli_instructions_override_replaces_default_not_general(instruction_path
     selected.write_text("Selected review guidance.\n", encoding="utf-8")
     (checkout / "AGENTS.md").write_text("Independent general guidance.\n", encoding="utf-8")
     (checkout / ".github").mkdir()
-    # An unselected default must not even be validated.
+    # Conventional review Markdown has no meaning unless selected in consumer settings.
     (checkout / ".github/cscs-review.md").write_bytes(b"\xff")
-    context.main(["instructions", "--checkout", str(checkout), "--output", str(output),
-                  "--review-instructions-path", relative])
+    context.stage_instructions(checkout, output, instructions_path=relative)
     bundle = output.read_text(encoding="utf-8")
     assert "Independent general guidance.\n" in bundle
     assert "Selected review guidance.\n" in bundle
@@ -609,23 +593,21 @@ def test_cli_instructions_override_replaces_default_not_general(instruction_path
     assert ".github/cscs-review.md" not in capsys.readouterr().out
 
 
-def test_cli_instructions_missing_override_does_not_fall_back(instruction_paths, capsys):
-    """Fail a required missing override without fallback or any output artifact."""
+def test_stage_instructions_missing_configured_file_does_not_fall_back(instruction_paths, capsys):
+    """Fail a missing configured source without substituting another Markdown file."""
     checkout, output = instruction_paths
     (checkout / "AGENTS.md").write_text("General guidance.\n")
     (checkout / ".github").mkdir()
     (checkout / ".github/cscs-review.md").write_text("Default review guidance.\n")
-    with pytest.raises(SystemExit) as error:
-        context.main(["instructions", "--checkout", str(checkout), "--output", str(output),
-                      "--review-instructions-path", "missing.md"])
-    assert error.value.code == 1
-    assert json.dumps("missing.md") in capsys.readouterr().err
+    with pytest.raises((ValueError, OSError)) as error:
+        context.stage_instructions(checkout, output, instructions_path="missing.md")
+    assert json.dumps("missing.md") in str(error.value)
     assert not output.parent.exists()
 
 
 @pytest.mark.parametrize("relative", ["AGENTS.md", ".github/cscs-review.md"])
 @pytest.mark.parametrize("symlink", [False, True])
-def test_cli_instructions_preserves_utf8_sources_as_inert_data(
+def test_stage_instructions_preserves_utf8_sources_as_inert_data(
         instruction_paths, tmp_path, capsys, relative, symlink):
     """Preserve UTF-8 instruction bytes without execution or leaking contents to logs."""
     checkout, output = instruction_paths
@@ -640,26 +622,25 @@ def test_cli_instructions_preserves_utf8_sources_as_inert_data(
         instructions.symlink_to(checkout / "docs/instructions")
     else:
         instructions.write_bytes(content)
-    context.main(["instructions", "--checkout", str(checkout), "--output", str(output)])
+    context.stage_instructions(checkout, output, instructions_path=relative if relative != "AGENTS.md" else "")
     assert content in output.read_bytes()
     assert instructions.read_bytes() == content
     logs = capsys.readouterr().out
-    assert json.dumps(relative) in logs
     assert "touch" not in logs and "SECRETS" not in logs and "café" not in logs
     assert not marker.exists()
 
 
 @pytest.mark.parametrize("override", [False, True])
-def test_cli_instructions_same_resolved_file_is_review_specific_once(instruction_paths, override):
+def test_stage_instructions_same_resolved_file_is_review_specific_once(instruction_paths, override):
     """Include aliased guidance only once with review-specific precedence."""
     checkout, output = instruction_paths
     content = "Shared consumer instructions.\n"
     (checkout / "AGENTS.md").write_text(content)
-    options = ["--review-instructions-path", "AGENTS.md"] if override else []
+    relative = "AGENTS.md" if override else ".github/cscs-review.md"
     if not override:
         (checkout / ".github").mkdir()
         (checkout / ".github/cscs-review.md").symlink_to("../AGENTS.md")
-    context.main(["instructions", "--checkout", str(checkout), "--output", str(output), *options])
+    context.stage_instructions(checkout, output, instructions_path=relative)
     bundle = output.read_text(encoding="utf-8")
     assert bundle.count(content) == 1
     assert "## Review-specific instructions" in bundle
@@ -668,7 +649,7 @@ def test_cli_instructions_same_resolved_file_is_review_specific_once(instruction
 
 @pytest.mark.parametrize("relative", ["AGENTS.md", ".github/cscs-review.md"])
 @pytest.mark.parametrize("kind", ["broken", "outside", "directory", "loop", "fifo", "utf8"])
-def test_cli_instructions_rejects_invalid_sources(instruction_paths, tmp_path, relative, kind, capsys):
+def test_stage_instructions_rejects_invalid_sources(instruction_paths, tmp_path, relative, kind, capsys):
     """Reject unreadable, escaping, nonregular, or invalid-UTF-8 sources before output creation."""
     checkout, output = instruction_paths
     instructions = checkout / relative
@@ -690,17 +671,16 @@ def test_cli_instructions_rejects_invalid_sources(instruction_paths, tmp_path, r
         os.mkfifo(instructions)
     else:
         instructions.write_bytes(b"private-invalid-content\xff")
-    with pytest.raises(SystemExit) as error:
-        context.main(["instructions", "--checkout", str(checkout), "--output", str(output)])
-    assert error.value.code == 1
+    with pytest.raises((ValueError, OSError)) as error:
+        context.stage_instructions(checkout, output, instructions_path=".github/cscs-review.md")
     assert not output.parent.exists()
     logs = capsys.readouterr()
-    assert json.dumps(relative) in logs.err
+    assert json.dumps(relative) in str(error.value)
     assert "private-invalid-content" not in logs.out + logs.err
 
 
 @pytest.mark.parametrize("kind", ["broken", "outside", "loop", "file"])
-def test_cli_instructions_missing_descendant_does_not_hide_invalid_parent(
+def test_stage_instructions_missing_descendant_does_not_hide_invalid_parent(
         instruction_paths, tmp_path, kind):
     """Reject invalid parent paths instead of treating their absent descendants as optional."""
     checkout, output = instruction_paths
@@ -715,14 +695,13 @@ def test_cli_instructions_missing_descendant_does_not_hide_invalid_parent(
         parent.symlink_to(".github")
     else:
         parent.write_text("not a directory")
-    with pytest.raises(SystemExit) as error:
-        context.main(["instructions", "--checkout", str(checkout), "--output", str(output)])
-    assert error.value.code == 1
+    with pytest.raises((ValueError, OSError)) as error:
+        context.stage_instructions(checkout, output, instructions_path=".github/cscs-review.md")
     assert not output.parent.exists()
 
 
 @pytest.mark.parametrize("relative", ["AGENTS.md", ".github/cscs-review.md"])
-def test_cli_instructions_unreadable_file_is_not_treated_as_missing(
+def test_stage_instructions_unreadable_file_is_not_treated_as_missing(
         instruction_paths, monkeypatch, relative):
     """Fail unreadable guidance deterministically instead of silently skipping it."""
     checkout, output = instruction_paths
@@ -739,9 +718,8 @@ def test_cli_instructions_unreadable_file_is_not_treated_as_missing(
 
     # Deterministic even when the suite runs with permission-bypass privileges.
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
-    with pytest.raises(SystemExit) as error:
-        context.main(["instructions", "--checkout", str(checkout), "--output", str(output)])
-    assert error.value.code == 1
+    with pytest.raises((ValueError, OSError)) as error:
+        context.stage_instructions(checkout, output, instructions_path=relative if relative != "AGENTS.md" else "")
     assert not output.parent.exists()
 
 
@@ -749,13 +727,11 @@ def test_cli_instructions_unreadable_file_is_not_treated_as_missing(
     "/absolute.md", "../outside.md", "docs/../../outside.md",
     "bad\nname.md", "bad\tname.md", "bad\x00name.md", "bad\x7fname.md",
 ])
-def test_cli_instructions_rejects_malformed_override_paths(instruction_paths, relative):
-    """Reject absolute, traversing, and nonprintable override paths before staging."""
+def test_stage_instructions_rejects_malformed_configured_paths(instruction_paths, relative):
+    """Reject absolute, traversing, and nonprintable configured paths before staging."""
     checkout, output = instruction_paths
-    with pytest.raises(SystemExit) as error:
-        context.main(["instructions", "--checkout", str(checkout), "--output", str(output),
-                      "--review-instructions-path", relative])
-    assert error.value.code == 1
+    with pytest.raises((ValueError, OSError)) as error:
+        context.stage_instructions(checkout, output, instructions_path=relative)
     assert not output.parent.exists()
 
 
@@ -763,7 +739,7 @@ def test_cli_instructions_rejects_malformed_override_paths(instruction_paths, re
     "checkout", "inside", "existing", "input-general", "input-review",
     "symlink-general", "symlink-review", "hardlink-general", "hardlink-review",
 ])
-def test_cli_instructions_output_cannot_overwrite_checkout_or_inputs(
+def test_stage_instructions_output_cannot_overwrite_checkout_or_inputs(
         instruction_paths, tmp_path, kind):
     """Protect source instructions and existing outputs against direct, symlink, and hardlink aliases."""
     checkout, _ = instruction_paths
@@ -787,9 +763,8 @@ def test_cli_instructions_output_cannot_overwrite_checkout_or_inputs(
             os.link(instructions, output)
         else:
             output.write_text("preserve existing output\n")
-    with pytest.raises(SystemExit) as error:
-        context.main(["instructions", "--checkout", str(checkout), "--output", str(output)])
-    assert error.value.code == 1
+    with pytest.raises((ValueError, OSError)) as error:
+        context.stage_instructions(checkout, output, instructions_path=".github/cscs-review.md")
     assert general.read_text() == "preserve general instructions\n"
     assert review.read_text() == "preserve review instructions\n"
     if kind == "existing":
@@ -797,11 +772,130 @@ def test_cli_instructions_output_cannot_overwrite_checkout_or_inputs(
     assert not (checkout / "staged.md").exists()
 
 
-def test_cli_instructions_missing_source_still_rejects_output_inside_checkout(instruction_paths):
+def test_stage_instructions_missing_source_still_rejects_output_inside_checkout(instruction_paths):
     """Reject a checkout-local output even when all instruction sources are absent."""
     checkout, _ = instruction_paths
     output = checkout / "AGENTS.md"
-    with pytest.raises(SystemExit) as error:
-        context.main(["instructions", "--checkout", str(checkout), "--output", str(output)])
-    assert error.value.code == 1
+    with pytest.raises((ValueError, OSError)) as error:
+        context.stage_instructions(checkout, output)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("selected", range(4))
+def test_general_guidance_uses_first_existing_supported_file(instruction_paths, selected):
+    """Select one general source in priority order without reading later invalid files."""
+    checkout, output = instruction_paths
+    candidates = GENERAL_SOURCES[selected:]
+    for index, relative in enumerate(candidates):
+        source = checkout / relative
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"Selected general guidance.\n" if index == 0 else b"\xff")
+    context.stage_instructions(checkout, output)
+    bundle = output.read_text()
+    assert "Selected general guidance.\n" in bundle
+    assert f"Source: {json.dumps(candidates[0])}" in bundle
+    assert "## Review-specific instructions" not in bundle
+
+
+@pytest.mark.parametrize("selected", range(4))
+def test_invalid_selected_general_guidance_does_not_fall_back(instruction_paths, selected):
+    """Reject a broken first-existing source instead of silently choosing lower-priority guidance."""
+    checkout, output = instruction_paths
+    candidates = GENERAL_SOURCES[selected:]
+    for relative in candidates:
+        source = checkout / relative
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("Lower-priority guidance.\n")
+    first = checkout / candidates[0]
+    first.unlink()
+    first.symlink_to("missing")
+    with pytest.raises((ValueError, OSError)) as error:
+        context.stage_instructions(checkout, output)
+    assert not output.exists()
+
+
+def test_review_markdown_is_not_discovered_without_configuration(instruction_paths):
+    """Ignore conventional review Markdown unless instructions-path selects it."""
+    checkout, output = instruction_paths
+    source = checkout / ".github/cscs-review.md"
+    source.parent.mkdir()
+    source.write_bytes(b"unselected-invalid-utf8\xff")
+    context.stage_instructions(checkout, output)
+    assert output.read_bytes() == b""
+
+
+@pytest.mark.parametrize("configuration", ["{}", "references: []"])
+def test_prepare_inputs_assembles_trusted_bundle(history, config_factory, tmp_path, configuration):
+    """Assemble committed context and default guidance with optional empty references."""
+    checkout, metadata, _ = history
+    default = tmp_path / "default"
+    default.mkdir()
+    (default / "review.yaml").write_text(configuration)
+    (default / "AGENTS.md").write_text("Trusted default guidance.\n")
+    (checkout / "AGENTS.md").write_text("Untrusted PR guidance.\n")
+    source = config_factory()
+    timing = load(source / "limits.json")
+    output = tmp_path / "prepared"
+    context.prepare_inputs(default, checkout, metadata, output,
+                           config_path="review.yaml", timing=timing, config_source=source)
+    assert {path.name for path in output.iterdir()} == {
+        "context.md", "AGENTS.md", "config", "reference-material"}
+    assert "+review this" in (output / "context.md").read_text()
+    assert "Trusted default guidance." in (output / "AGENTS.md").read_text()
+    assert "Untrusted PR guidance." not in (output / "AGENTS.md").read_text()
+    assert json.loads((output / "reference-material/metadata.json").read_text()) == []
+    assert (output / "reference-material/files").is_dir()
+    assert json.loads((output / "config/limits.json").read_text()) == timing
+
+
+@pytest.mark.parametrize("kind", ["existing", "checkout", "default", "source", "alias"])
+def test_prepare_inputs_requires_fresh_external_root(history, config_factory, tmp_path, kind):
+    """Reject occupied roots and input aliases without changing any input."""
+    checkout, metadata, _ = history
+    default = tmp_path / "default"
+    default.mkdir()
+    (default / "AGENTS.md").write_text("Preserve guidance.\n")
+    source = config_factory()
+    output = tmp_path / "prepared"
+    if kind == "existing":
+        output.mkdir()
+        (output / "keep").write_text("Preserve output.\n")
+    elif kind == "alias":
+        output.symlink_to(checkout, target_is_directory=True)
+        output = output / "prepared"
+    else:
+        output = {"checkout": checkout, "default": default, "source": source}[kind] / "prepared"
+    with pytest.raises((ValueError, OSError)):
+        context.prepare_inputs(default, checkout, metadata, output,
+                               config_path="", timing=load(source / "limits.json"), config_source=source)
+    assert (default / "AGENTS.md").read_text() == "Preserve guidance.\n"
+    assert (checkout / "feature.txt").read_text() == "review this\n"
+    if kind == "existing":
+        assert (output / "keep").read_text() == "Preserve output.\n"
+    else:
+        assert not output.exists()
+
+
+def test_prepare_inputs_rolls_back_partial_bundle(history, config_factory, tmp_path, monkeypatch):
+    """Remove only owned partial output after a late assembly failure."""
+    checkout, metadata, _ = history
+    default = tmp_path / "default"
+    default.mkdir()
+    (default / "AGENTS.md").write_text("Preserve guidance.\n")
+    source = config_factory()
+    output = tmp_path / "prepared"
+    sibling = tmp_path / "keep"
+    sibling.write_text("Preserve sibling.\n")
+
+    def fail(*args, **kwargs):
+        """Abort the final staging operation after earlier inputs have been written."""
+        raise OSError("runtime staging failed")
+
+    monkeypatch.setattr(context.runtime_config, "stage", fail)
+    with pytest.raises(OSError, match="runtime staging failed"):
+        context.prepare_inputs(default, checkout, metadata, output,
+                               config_path="", timing=load(source / "limits.json"), config_source=source)
+    assert not output.exists()
+    assert sibling.read_text() == "Preserve sibling.\n"
+    assert (default / "AGENTS.md").read_text() == "Preserve guidance.\n"
+    assert (checkout / "feature.txt").read_text() == "review this\n"

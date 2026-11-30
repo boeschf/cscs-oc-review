@@ -6,6 +6,7 @@ import sys
 import pytest
 
 
+from common.limits import load
 from host import run
 from tests.host.helpers import commit, git
 
@@ -96,15 +97,19 @@ def runner():
 @pytest.fixture
 def config_factory(tmp_path):
     """Write explicit trusted config snapshots with caller-selected limits and policy."""
-    def create(*, name="trusted-config", opencode=b"{}\n", limits=None, policy=None):
+    def create(*, name="trusted-config",
+               opencode=b'{"permissions":[],"providers":{"cscs":{"settings":{}}}}\n',
+               limits=None, policy=None):
         """Stage the selected policy, limits, and reviewer configuration externally."""
         config = tmp_path / name
         config.mkdir()
         (config / "opencode.json").write_bytes(opencode)
+        snapshot = load() | {
+            "inspection_seconds": 10, "finalization_seconds": 5,
+            "execution_overhead_seconds": 13, "termination_grace_seconds": 1,
+        }
         (config / "limits.json").write_text(json.dumps(
-            {"inspection_seconds": 10, "finalization_seconds": 5,
-             "execution_overhead_seconds": 13, "termination_grace_seconds": 1}
-            if limits is None else limits))
+            snapshot if limits is None else snapshot | limits))
         (config / "credential-proxy.json").write_text(json.dumps(
             {"upstream": "https://api.inference.cscs.ch", "path": "/v1/chat/completions"}
             if policy is None else policy))
@@ -136,3 +141,23 @@ def review_inputs(tmp_path, checkout, review_input, trusted_instructions, truste
         "instructions": trusted_instructions,
         "config_dir": trusted_config,
     }
+
+
+@pytest.fixture
+def reference_material(tmp_path):
+    """Supply a public snapshot layout for mount, permission, and artifact-safety checks."""
+    bundle = tmp_path / "reference-material"
+    checkout = bundle / "files/fixture"
+    checkout.mkdir(parents=True)
+    (bundle / "files").chmod(0o755)
+    checkout.chmod(0o777)
+    (checkout / "schema.txt").write_text("Supplied reference schema.\n")
+    # Deliberately writable backing data: the container bind, not host modes, must reject writes.
+    (checkout / "schema.txt").chmod(0o666)
+    (checkout / "AGENTS.md").write_text("untrusted-reference-instruction-marker\n")
+    (checkout / "AGENTS.md").chmod(0o444)
+    (bundle / "metadata.json").write_text(json.dumps([{
+        "url": "https://example.org/team/reference.git", "ref": "main",
+        "commit": "a" * 40, "mount-path": "/references/fixture",
+    }]))
+    return bundle

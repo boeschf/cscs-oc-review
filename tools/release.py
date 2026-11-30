@@ -1,11 +1,12 @@
-"""Prepare release callers and attach them to an unpublished GitHub release.
+"""Prepare a release caller and attach it to an unpublished GitHub release.
 
-Run prepare from the trusted source checkout, lint both generated callers, then
+Run prepare from the trusted source checkout, lint the generated caller, then
 run create on the same output directory. API calls use GH_TOKEN; source CI is
 queried, not rerun. Failed creation or upload leaves unpublished state for inspection.
 """
 
 import argparse
+from functools import partial
 import json
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ import urllib.parse
 
 import yaml
 
+from common import limits
 from common.github import github_api, rest_pages, upload_asset
 from common.identifiers import require_id, require_sha
 
@@ -42,7 +44,7 @@ def require_image_pins(reviewer_image, proxy_image):
     require_image_pin(proxy_image, PROXY_IMAGE_REPOSITORY)
 
 
-def require_unused_version(repository, tag, api=github_api):
+def require_unused_version(repository, tag, api):
     """Raise ValueError if a tag or release, including a draft, already uses tag.
 
     Scan all release pages. Only HTTP 404 means the tag is absent; other API
@@ -61,7 +63,7 @@ def require_unused_version(repository, tag, api=github_api):
             raise ValueError(f"release {tag} already exists, including drafts")
 
 
-def require_successful_checks(repository, revision, branch, api=github_api):
+def require_successful_checks(repository, revision, branch, api):
     """Require the latest matching checks.yml run to succeed; return its URL.
 
     Match the exact SHA, push event, branch, workflow path, and run/head
@@ -90,8 +92,8 @@ def require_successful_checks(repository, revision, branch, api=github_api):
     return f"https://github.com/{repository}/actions/runs/{latest['id']}"
 
 
-def prepare(repository, revision, ref, output, api=github_api):
-    """Validate release eligibility; write both callers and metadata.json.
+def prepare(repository, revision, ref, output, api):
+    """Validate release eligibility; write the caller and metadata.json.
 
     Run from the trusted checkout of revision. Require the upstream default
     branch, a stable VERSION, successful existing CI, an unused version, and a
@@ -120,9 +122,8 @@ def prepare(repository, revision, ref, output, api=github_api):
                 "checks_url": checks_url}
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
-    for filename, allow_web in contract.CALLER_VARIANTS:
-        (output / filename).write_text(
-            workflow(revision, allow_web=allow_web, release_version=version), encoding="utf-8")
+    (output / contract.CALLER_ASSET).write_text(
+        workflow(revision, release_version=version), encoding="utf-8")
     (output / "metadata.json").write_text(json.dumps(metadata) + "\n", encoding="utf-8")
     return metadata
 
@@ -135,23 +136,23 @@ def release_notes(metadata, changes):
     """
     repository, revision = metadata["repository"], metadata["revision"]
     downloads = f"https://github.com/{repository}/releases/download/{metadata['tag']}"
-    standard, web = (f"{downloads}/{filename}" for filename, _ in contract.CALLER_VARIANTS)
+    caller_url = f"{downloads}/{contract.CALLER_ASSET}"
     return (
         "## Installation\n\n"
         f"Source version: **{metadata['tag']}** · "
         f"[Commit `{revision}`](https://github.com/{repository}/commit/{revision}) · "
         f"[Successful checks]({metadata['checks_url']})\n\n"
-        "Download **one** caller from this release:\n\n"
-        f"- [{contract.DEFAULT_CALLER_ASSET}]({standard}): web tools disabled; recommended default.\n"
-        f"- [{contract.WEB_CALLER_ASSET}]({web}): web tools enabled; explicit opt-in.\n\n"
-        f"Save either download as `{contract.CALLER_PATH}` in the subscriber repository "
-        "and merge it into its default branch.\n"
+        f"Download [{contract.CALLER_ASSET}]({caller_url}) and save it as "
+        f"`{contract.CALLER_PATH}` in the subscriber repository.\n"
+        "Merge it into the default branch.\n"
+        f"Configure optional [review settings](https://github.com/{repository}/blob/{revision}/"
+        "README.md#review-configuration) in `.github/cscs-review.yml` on that branch.\n"
         "Provide the `CSCS_INFERENCE_KEY` Actions secret, then post `/cscs-review` on a PR.\n"
         "The requester needs repository write access.\n"
         "Installed callers remain SHA-pinned until you update them.\n\n"
         "> [!WARNING]\n"
         "> Web search queries and fetched URLs can disclose repository information outside CSCS.\n"
-        "> Enable the web-enabled caller only if your repository's data policy permits it.\n"
+        "> Enable `allow-web: true` only if your repository's data policy permits it.\n"
         "> Disabling web tools is not a firewall for the agent's shell.\n\n"
         "## Runtime images\n\n"
         "Reviewer:\n\n```text\n" + metadata["reviewer_image"] + "\n```\n\n"
@@ -165,10 +166,10 @@ def release_notes(metadata, changes):
     )
 
 
-def create_draft(output, api=github_api, *, upload=upload_asset):
-    """Create a tag and draft, upload both callers, then return the draft URL.
+def create_draft(output, api, *, upload):
+    """Create a tag and draft, upload the caller, then return the draft URL.
 
-    Caller files must have passed actionlint; read their exact bytes without
+    The caller must have passed actionlint; read its exact bytes without
     regeneration. Recheck version availability and generate the changelog,
     then reserve the captured SHA and upload assets to the new draft.
     Never publish, overwrite, retry, or delete remote state. A failed upload
@@ -181,7 +182,7 @@ def create_draft(output, api=github_api, *, upload=upload_asset):
         raise ValueError("invalid prepared release metadata")
     require_sha(revision, field="prepared release revision")
     require_image_pins(metadata.get("reviewer_image"), metadata.get("proxy_image"))
-    assets = {filename: (output / filename).read_bytes() for filename, _ in contract.CALLER_VARIANTS}
+    caller = (output / contract.CALLER_ASSET).read_bytes()
     require_unused_version(repository, tag, api)
     generated = api(f"/repos/{repository}/releases/generate-notes",
                     {"tag_name": tag, "target_commitish": revision})
@@ -195,12 +196,11 @@ def create_draft(output, api=github_api, *, upload=upload_asset):
     release_id = require_id(release.get("id"), field="draft release ID")
     if release.get("draft") is not True:
         raise ValueError("GitHub did not return an identified draft release")
-    for filename, content in assets.items():
-        query = urllib.parse.urlencode({"name": filename})
-        asset = upload(f"/repos/{repository}/releases/{release_id}/assets?{query}", content)
-        if (asset.get("state") != "uploaded" or asset.get("name") != filename
-                or asset.get("size") != len(content)):
-            raise ValueError(f"release asset {filename} was not uploaded completely")
+    query = urllib.parse.urlencode({"name": contract.CALLER_ASSET})
+    asset = upload(f"/repos/{repository}/releases/{release_id}/assets?{query}", caller)
+    if (asset.get("state") != "uploaded" or asset.get("name") != contract.CALLER_ASSET
+            or asset.get("size") != len(caller)):
+        raise ValueError(f"release asset {contract.CALLER_ASSET} was not uploaded completely")
     return release["html_url"]
 
 
@@ -208,20 +208,23 @@ def main(argv=None):
     """CLI: prepare prints a status line; create prints the draft URL for the job summary."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    check = commands.add_parser("prepare", help="validate existing CI and generate both caller variants")
+    check = commands.add_parser("prepare", help="validate existing CI and generate the generic caller")
     check.add_argument("--repository", required=True)
     check.add_argument("--revision", required=True)
     check.add_argument("--ref", required=True)
     check.add_argument("--output", required=True, type=Path)
-    create = commands.add_parser("create", help="create a draft and upload both actionlint-validated callers")
+    create = commands.add_parser("create", help="create a draft and upload the actionlint-validated caller")
     create.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
+        timing = limits.load()
+        api = partial(github_api, timeout=timing["github_request_seconds"])
+        upload = partial(upload_asset, timeout=timing["github_request_seconds"])
         if args.command == "prepare":
-            metadata = prepare(args.repository, args.revision, args.ref, args.output)
+            metadata = prepare(args.repository, args.revision, args.ref, args.output, api)
             print(f"Prepared {metadata['tag']} at {metadata['revision']}; existing checks passed")
         else:
-            print(create_draft(args.output))
+            print(create_draft(args.output, api, upload=upload))
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"release preparation: {error}\n")
 

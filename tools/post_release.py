@@ -8,6 +8,7 @@ Reruns consult PR history before checking branch existence or current VERSION.
 import argparse
 import base64
 import binascii
+from functools import partial
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,6 +17,7 @@ import yaml
 
 from common.github import github_api, rest_pages
 from common.identifiers import require_id, require_sha
+from common import limits
 
 from .caller import workflow
 from . import release_contract as contract
@@ -35,17 +37,18 @@ class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def download_caller(tag):
-    """Download the exact release's public web caller without sending GH_TOKEN.
+def download_caller(tag, *, timeout):
+    """Download the exact release's public generic caller without sending GH_TOKEN.
 
     GitHub redirects public assets to its storage service. Keep this client
     separate from authenticated API calls and bound the downloaded input size.
     """
     contract.version_from_tag(tag)
     url = (f"https://github.com/{contract.REPOSITORY}/releases/download/{tag}/"
-           f"{contract.WEB_CALLER_ASSET}")
+           f"{contract.CALLER_ASSET}")
     request = urllib.request.Request(url, headers={"User-Agent": "cscs-oc-review-release"})
-    with urllib.request.build_opener(HTTPSRedirect()).open(request, timeout=60) as response:
+    with urllib.request.build_opener(HTTPSRedirect()).open(
+            request, timeout=timeout) as response:
         content = response.read(MAX_CALLER_BYTES + 1)
     if len(content) > MAX_CALLER_BYTES:
         raise ValueError("release caller exceeds the download size limit")
@@ -101,7 +104,7 @@ def _ancestor(api, base, older, newer):
 
 
 def _caller_revision(content):
-    """Validate the canonical web caller without regenerating the installed bytes.
+    """Validate the canonical generic caller without regenerating the installed bytes.
 
     Compare parsed structure with the shared generator to avoid a second caller
     schema. Comments and formatting survive; custom jobs, inputs, permissions,
@@ -116,11 +119,11 @@ def _caller_revision(content):
         if upstream != contract.REVIEW_WORKFLOW or not separator:
             raise ValueError("caller must pin the upstream review workflow to a full SHA")
         require_sha(revision, field="caller revision")
-        if document != yaml.safe_load(workflow(revision, allow_web=True)):
-            raise ValueError("caller must be the standard web-enabled workflow without custom inputs")
+        if document != yaml.safe_load(workflow(revision)):
+            raise ValueError("caller must be the standard generic workflow without custom inputs")
         return revision
     except (UnicodeError, yaml.YAMLError, AttributeError, KeyError, TypeError) as error:
-        raise ValueError("caller must be valid UTF-8 YAML with a pinned web-enabled review job") from error
+        raise ValueError("caller must be valid UTF-8 YAML with a pinned generic review job") from error
 
 
 def _previous_pr(api, base, branch):
@@ -143,7 +146,7 @@ def _result(state, pr, tag):
     return {"state": state, "url": f"https://github.com/{contract.REPOSITORY}/pull/{number}", "tag": tag}
 
 
-def _resume_branch(api, base, revision, parent, updates, changed):
+def _resume_branch(api, base, revision, parent, updates):
     """Accept an orphan only when its sole commit is the exact planned update."""
     commit = api(f"{base}/git/commits/{revision}")
     if [item["sha"] for item in commit["parents"]] != [parent]:
@@ -151,7 +154,7 @@ def _resume_branch(api, base, revision, parent, updates, changed):
     comparison = api(f"{base}/compare/{parent}...{revision}")
     files = comparison.get("files", [])
     if (comparison.get("status") != "ahead"
-            or {item["filename"] for item in files} != changed
+            or {item["filename"] for item in files} != updates.keys()
             or any(item["status"] not in {"added", "modified"} for item in files)):
         raise ValueError("existing maintenance branch contains unexpected changes")
     if any(_file(api, base, path, revision) != content for path, content in updates.items()):
@@ -178,11 +181,11 @@ def _create_branch(api, base, branch, parent, updates, tag):
     api(f"{base}/git/refs", {"ref": "refs/heads/" + branch, "sha": require_sha(commit["sha"])})
 
 
-def prepare(repository, release_id, *, api=github_api, download=download_caller):
+def prepare(repository, release_id, *, api, download):
     """Return a created/open/merged/closed maintenance PR result for one release.
 
     Require a published upstream stable release, matching source versions, forward
-    ancestry, and a canonical web caller. Resolve all conflicts before creating a
+    ancestry, and a canonical generic caller. Resolve all conflicts before creating a
     branch. Failures can leave an orphan branch, which a rerun checks before reuse.
     """
     if repository != contract.REPOSITORY:
@@ -230,13 +233,13 @@ def prepare(repository, release_id, *, api=github_api, download=download_caller)
     existing = _file(api, base, contract.CALLER_PATH, head, optional=True)
     if existing is not None:
         _ancestor(api, base, _caller_revision(existing), released)
-    updates = {"VERSION": (next_version + "\n").encode("utf-8"), contract.CALLER_PATH: caller}
-    changed = {path for path, content in updates.items()
-               if content != (current_version if path == "VERSION" else existing)}
+    updates = {"VERSION": (next_version + "\n").encode("utf-8")}
+    if caller != existing:
+        updates[contract.CALLER_PATH] = caller
     branch_ref = f"{base}/git/ref/heads/{branch}"
     orphan = _optional(api, branch_ref)
     if orphan is not None:
-        _resume_branch(api, base, require_sha(orphan["object"]["sha"]), head, updates, changed)
+        _resume_branch(api, base, require_sha(orphan["object"]["sha"]), head, updates)
     # Recheck before writing in case another release or maintainer advanced the default branch.
     if require_sha(api(default_ref)["object"]["sha"]) != head:
         raise ValueError("default branch advanced during preparation; rerun against its current state")
@@ -248,10 +251,10 @@ def prepare(repository, release_id, *, api=github_api, download=download_caller)
         "body": (
             f"## Post-release maintenance\n\n"
             f"- Release: [{tag}](https://github.com/{repository}/releases/tag/{tag}).\n"
-            f"- Install the unchanged `{contract.WEB_CALLER_ASSET}` asset as `{contract.CALLER_PATH}`.\n"
-            f"- Pin the reviewer to `{released}` with web search and fetch enabled.\n"
+            f"- Install the unchanged `{contract.CALLER_ASSET}` asset as `{contract.CALLER_PATH}`.\n"
+            f"- Pin the reviewer to `{released}` with default consumer configuration discovery.\n"
             f"- Advance `VERSION` from `{version}` to `{next_version}` for the next development cycle.\n\n"
-            "Web queries and fetched URLs can disclose repository details outside CSCS.\n"
+            "Consumer configuration, including `allow-web`, is maintained separately and is unchanged.\n"
             "The caller forwards only `CSCS_INFERENCE_KEY`, not the maintenance App credentials.\n"
             "Review CI and merge normally; this PR does not change the published release.\n"
         ),
@@ -266,7 +269,12 @@ def main(argv=None):
     parser.add_argument("--release-id", required=True, type=int)
     args = parser.parse_args(argv)
     try:
-        result = prepare(args.repository, args.release_id)
+        timing = limits.load()
+        result = prepare(
+            args.repository, args.release_id,
+            api=partial(github_api, timeout=timing["github_request_seconds"]),
+            download=partial(download_caller, timeout=timing["github_request_seconds"]),
+        )
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"post-release preparation: {error}\n")
     print(f"## Post-release maintenance for {result['tag']}\n")

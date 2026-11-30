@@ -10,14 +10,22 @@ import pytest
 from tests.host.helpers import TRUSTED_ROOT, completed_progress_scan, review_cli_args
 
 
-@pytest.mark.parametrize("target", ["checkout-alias", "context", "instructions-alias", "configuration"])
-def test_runner_cannot_overwrite_inputs(tmp_path, trusted_instructions, trusted_config, checkout, target):
-    """Reject event-output aliases before source, context, guidance, or configuration can be truncated."""
+@pytest.mark.parametrize("target", [
+    "checkout-alias", "context", "instructions-alias", "configuration",
+    "reference-metadata", "reference-file", "reference-new-file", "reference-alias",
+])
+def test_runner_cannot_overwrite_inputs(
+        tmp_path, trusted_instructions, trusted_config, checkout, reference_material,
+        engine_factory, runner, monkeypatch, target):
+    """Reject input aliases with an engine that would otherwise reach artifact writes."""
     instructions = trusted_instructions
     source = checkout / "app.py"
-    environment = dict(os.environ, CSCS_INFERENCE_KEY="local-path-safety-test")
+    engine, _ = engine_factory()
+    monkeypatch.setenv("CSCS_INFERENCE_KEY", "local-path-safety-test")
     context = tmp_path / "context.md"
     context.write_text("important context\n")
+    reference_before = {path: path.read_bytes() for path in reference_material.rglob("*") if path.is_file()}
+    configuration_before = {path: path.read_bytes() for path in trusted_config.iterdir()}
     if target == "checkout-alias":
         alias = tmp_path / "looks-private"
         alias.symlink_to(checkout, target_is_directory=True)
@@ -26,21 +34,29 @@ def test_runner_cannot_overwrite_inputs(tmp_path, trusted_instructions, trusted_
         output = context
     elif target == "configuration":
         output = trusted_config / "opencode.json"
+    elif target == "reference-metadata":
+        output = reference_material / "metadata.json"
+    elif target in ("reference-file", "reference-new-file"):
+        output = reference_material / "files/fixture" / (
+            "schema.txt" if target == "reference-file" else "new-file.jsonl")
+    elif target == "reference-alias":
+        alias = tmp_path / "reference-alias"
+        alias.symlink_to(reference_material / "files", target_is_directory=True)
+        output = alias / "fixture/schema.txt"
     else:
         output = tmp_path / "instruction-alias"
         output.symlink_to(instructions)
-    # /bin/false is a real failing executable, not a simulated container. If the
-    # path guard regresses, opening stdout truncates the protected file before
-    # that executable fails. No container or model credentials are needed.
-    result = subprocess.run(review_cli_args(
-        engine="/bin/false", checkout=checkout, context=context, events=output,
-        instructions=instructions, config=trusted_config,
-    ), cwd=TRUSTED_ROOT, env=environment, text=True, capture_output=True)
-    assert result.returncode == 1
+    with pytest.raises(ValueError, match="events output must not overwrite"):
+        runner.run_review(
+            engine=str(engine), image="unused", proxy_image="unused", checkout=checkout,
+            context=context, events=output, instructions=instructions, config_dir=trusted_config,
+            reference_material=reference_material,
+        )
     assert source.read_text() == "important source\n"
     assert context.read_text() == "important context\n"
     assert instructions.read_text() == "trusted repository instructions\n"
-    assert (trusted_config / "opencode.json").read_text() == "{}\n"
+    assert {path: path.read_bytes() for path in trusted_config.iterdir()} == configuration_before
+    assert {path: path.read_bytes() for path in reference_material.rglob("*") if path.is_file()} == reference_before
 
 
 @pytest.mark.parametrize("alias", [False, True])
@@ -104,13 +120,14 @@ def test_progress_reports_silence_without_exposing_event_text(tmp_path, runner, 
 
             def wait(self, interval):
                 """Advance deterministic report ticks and publish one private event between them."""
+                assert interval == 0.25
                 self.count += 1
                 if self.count == 2:
                     os.write(output.fileno(), private_event)
                 return self.count > 2
 
         # Drive a quiet tick and an output tick without waiting for wall-clock time.
-        runner._report_progress(output, Reports(), runner.time.monotonic())
+        runner._report_progress(output, Reports(), runner.time.monotonic(), 0.25)
     progress = capsys.readouterr().out
     assert "0 bytes (+0)" in progress
     assert f"{len(private_event)} bytes (+{len(private_event)})" in progress
@@ -127,6 +144,7 @@ def test_progress_waits_for_complete_events_and_counts_them_once(tmp_path, runne
 
             def wait(self, interval):
                 """Split one completion event across deterministic report ticks before stopping."""
+                assert interval == 0.25
                 self.count += 1
                 if self.count == 1:
                     os.write(output.fileno(), b'{"type":"step_finish","part":{"reason":"length')
@@ -134,7 +152,7 @@ def test_progress_waits_for_complete_events_and_counts_them_once(tmp_path, runne
                     os.write(output.fileno(), b'"}}\n')
                 return self.count > 2
 
-        runner._report_progress(output, Reports(), runner.time.monotonic())
+        runner._report_progress(output, Reports(), runner.time.monotonic(), 0.25)
     lines = capsys.readouterr().out.splitlines()
     assert "events=none" in lines[0]
     assert "step_finish:1" in lines[1] and "last_finish=length" in lines[1]
@@ -265,9 +283,10 @@ def test_progress_classifies_tool_results_without_exposing_payload(
 
 @pytest.mark.parametrize("exit_code", [0, 7])
 def test_runner_retains_private_events_and_sanitized_diagnostics(
-        tmp_path, review_inputs, runner, monkeypatch, capfd, engine_factory, exit_code):
+        tmp_path, review_inputs, reference_material, runner, monkeypatch, capfd, engine_factory, exit_code):
     """Preserve private artifacts while independently asserting isolation, readonly mounts, and cleanup."""
     review_inputs["context"].write_text("private context marker\n")
+    review_inputs["reference_material"] = reference_material
     engine, state = engine_factory(exit_code=exit_code)
     monkeypatch.setenv("CSCS_INFERENCE_KEY", "private credential marker")
     events = review_inputs["events"]
@@ -302,6 +321,9 @@ def test_runner_retains_private_events_and_sanitized_diagnostics(
     assert "--env" in reviewer and "CSCS_REVIEW_PROXY_TOKEN" in reviewer
     assert "--env=XDG_CONFIG_HOME=/tmp/config" in proxy
     assert "--env=XDG_CONFIG_HOME=/tmp/config" not in reviewer
+    reference_mount = f"{reference_material / 'files'}:/references:ro"
+    assert reference_mount in reviewer
+    assert reference_mount not in proxy
     assert "CSCS_REVIEW_PROXY_TOKEN" not in proxy
     assert diagnostic_path.stat().st_mode & 0o777 == 0o600
     assert "private model marker" in events.read_text()
@@ -317,7 +339,8 @@ def test_hanging_reviewer_is_killed_and_container_cleanup_is_bounded(
     """Enforce the hard deadline, kill the engine client, and clean resources without source mutation."""
     engine, state = engine_factory(hang=True)
     monkeypatch.setenv("CSCS_INFERENCE_KEY", "local-deadline-test")
-    (review_inputs["config_dir"] / "limits.json").write_text(json.dumps({
+    limits_path = review_inputs["config_dir"] / "limits.json"
+    limits_path.write_text(json.dumps(json.loads(limits_path.read_text()) | {
         "inspection_seconds": 0.1, "finalization_seconds": 0.1,
         "execution_overhead_seconds": 1, "termination_grace_seconds": 0.1,
     }))
@@ -336,11 +359,12 @@ def test_hanging_reviewer_is_killed_and_container_cleanup_is_bounded(
     assert (review_inputs["checkout"] / "app.py").read_text() == "important source\n"
 
 
+@pytest.mark.parametrize("link", [os.symlink, os.link], ids=["symlink", "hardlink"])
 @pytest.mark.parametrize("suffix", ["diagnostics.json", "stderr.log"])
 def test_private_outputs_cannot_overwrite_inputs(
-        tmp_path, review_inputs, runner, monkeypatch, suffix):
+        tmp_path, review_inputs, runner, monkeypatch, suffix, link):
     """Reject diagnostic and stderr aliases to protected review inputs before event creation."""
-    (tmp_path / f"events.{suffix}").symlink_to(review_inputs["context"])
+    link(review_inputs["context"], tmp_path / f"events.{suffix}")
     monkeypatch.setenv("CSCS_INFERENCE_KEY", "local-path-safety-test")
     with pytest.raises(ValueError, match=suffix.split(".")[0]):
         runner.run_review(engine="/bin/true", image="unused", proxy_image="unused", **review_inputs)
@@ -348,13 +372,14 @@ def test_private_outputs_cannot_overwrite_inputs(
     assert not (tmp_path / "events.jsonl").exists()
 
 
-@pytest.mark.parametrize(("alias", "target", "error"), [
-    ("diagnostics", "events", "diagnostics"),
-    ("stderr", "events", "stderr"),
-    ("stderr", "diagnostics", "stderr"),
+@pytest.mark.parametrize("link", [os.symlink, os.link], ids=["symlink", "hardlink"])
+@pytest.mark.parametrize(("alias", "target"), [
+    ("diagnostics", "events"),
+    ("stderr", "events"),
+    ("stderr", "diagnostics"),
 ])
 def test_private_outputs_cannot_collide_with_other_artifacts(
-        tmp_path, review_inputs, runner, alias, target, error):
+        tmp_path, review_inputs, runner, alias, target, link):
     """Reject collisions among event, diagnostic, and stderr destinations without truncation."""
     artifacts = {
         "events": tmp_path / "events.jsonl",
@@ -362,21 +387,22 @@ def test_private_outputs_cannot_collide_with_other_artifacts(
         "stderr": tmp_path / "events.stderr.log",
     }
     artifacts[target].write_text("existing private artifact\n")
-    artifacts[alias].symlink_to(artifacts[target])
-    with pytest.raises(ValueError, match=error):
+    link(artifacts[target], artifacts[alias])
+    with pytest.raises(ValueError, match="output must not"):
         runner.run_review(engine="/bin/true", image="unused", proxy_image="unused",
                           **(review_inputs | {"events": artifacts["events"]}))
     assert artifacts[target].read_text() == "existing private artifact\n"
     assert review_inputs["context"].read_text() == "review input\n"
 
 
+@pytest.mark.parametrize("link", [os.symlink, os.link], ids=["symlink", "hardlink"])
 @pytest.mark.parametrize("artifact", ["diagnostics", "stderr"])
 def test_private_outputs_cannot_overwrite_source(
-        review_inputs, runner, artifact):
+        review_inputs, runner, artifact, link):
     """Reject diagnostic and stderr aliases into the source tree before creating events."""
     events = review_inputs["events"]
     suffix = ".diagnostics.json" if artifact == "diagnostics" else ".stderr.log"
-    events.with_suffix(suffix).symlink_to(review_inputs["checkout"] / "app.py")
+    link(review_inputs["checkout"] / "app.py", events.with_suffix(suffix))
     with pytest.raises(ValueError, match=artifact):
         runner.run_review(engine="/bin/true", image="unused", proxy_image="unused", **review_inputs)
     assert (review_inputs["checkout"] / "app.py").read_text() == "important source\n"
@@ -410,18 +436,51 @@ def test_runner_rejects_pr_configuration_symlinks(
     {"inspection_seconds": 0},
     {"finalization_seconds": True},
     {"termination_grace_seconds": float("inf")},
+    {"container_command_seconds": -1},
+    {"progress_report_seconds": False},
+    {"provider_header_seconds": float("nan")},
+    None,
     {"execution_seconds": 17},
 ])
 def test_invalid_limits_fail_before_launch(
         review_inputs, runner, changes):
-    """Reject incomplete or nonpositive, boolean, and nonfinite execution limits before engine launch."""
+    """Reject missing, unknown, nonpositive, boolean, and nonfinite shared limits before launch."""
     path = review_inputs["config_dir"] / "limits.json"
     limits = json.loads(path.read_text())
-    path.write_text(json.dumps(limits | changes))
+    if changes is None:
+        del limits["github_request_seconds"]
+    else:
+        limits.update(changes)
+    path.write_text(json.dumps(limits))
     output = review_inputs["events"]
     with pytest.raises(ValueError, match="limits.json"):
         runner.run_review(engine="/bin/true", image="unused", proxy_image="unused", **review_inputs)
     assert not output.exists()
+
+
+@pytest.mark.parametrize(("remaining", "cleanup", "expected"), [
+    (2, False, 2),
+    (20, False, 7),
+    (-1, True, 7),
+])
+def test_proxy_command_caps_use_snapshot_and_fresh_cleanup_deadlines(
+        tmp_path, runner, monkeypatch, remaining, cleanup, expected):
+    """Clamp startup commands to remaining time but grant each cleanup its configured cap."""
+    proxy = runner.CredentialProxy(
+        "/engine", "unused", "test", tmp_path, {}, "private-key",
+        100 + remaining, command_timeout=7,
+    )
+    monkeypatch.setattr(runner.time, "monotonic", lambda: 100)
+    timeouts = []
+
+    def command(arguments, **kwargs):
+        """Record command deadlines without starting an engine."""
+        timeouts.append(kwargs["timeout"])
+
+    monkeypatch.setattr(runner.subprocess, "run", command)
+    proxy._run(["network", "ls"], cleanup=cleanup)
+    proxy._run(["network", "ls"], cleanup=cleanup)
+    assert timeouts == [expected, expected]
 
 
 
@@ -531,3 +590,28 @@ def test_cli_imports_only_from_trusted_package_root(
     assert not marker.exists()
     resources = json.loads(state.read_text())
     assert not resources["containers"] and not resources["network"]
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_runner_rejects_pr_supplied_reference_material(
+        tmp_path, review_inputs, reference_material, runner, alias):
+    """Reject reference bundles inside the PR checkout, including aliases outside it."""
+    supplied = review_inputs["checkout"] / "reference-material"
+    reference_material.rename(supplied)
+    selected = supplied
+    if alias:
+        selected = tmp_path / "looks-trusted"
+        selected.symlink_to(supplied, target_is_directory=True)
+    before = (supplied / "metadata.json").read_bytes()
+    with pytest.raises(ValueError, match="reference material must be outside"):
+        runner.run_review(engine="/bin/true", image="unused", proxy_image="unused",
+                          reference_material=selected, **review_inputs)
+    assert (supplied / "metadata.json").read_bytes() == before
+    assert not review_inputs["events"].exists()
+
+
+def test_checkout_state_detects_worktree_changes(checkout, runner):
+    """Use an explicit Git deadline while retaining source-integrity detection."""
+    before = runner.checkout_state(checkout, timeout=10)
+    (checkout / "app.py").write_text("changed source\n")
+    assert runner.checkout_state(checkout, timeout=10) != before

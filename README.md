@@ -29,59 +29,87 @@ No GitHub App, hosted receiver, PAT, registry credential, or CSCS-CI registratio
    This overwrites an existing caller at that path.
 
    ```bash
-   caller=cscs-review.yml # Use cscs-review-web.yml to enable web tools.
    mkdir -p .github/workflows &&
      curl --fail --location --silent --show-error \
-       "https://github.com/eth-cscs/cscs-oc-review/releases/latest/download/$caller" \
+       https://github.com/eth-cscs/cscs-oc-review/releases/latest/download/cscs-review.yml \
        --output .github/workflows/cscs-review.yml
    ```
 
-3. Review the downloaded file, preserve any custom inputs, and configure the inference secret and optional project instructions described below.
+3. Review the downloaded file, configure the inference secret, and add optional review settings described below.
 4. Merge the caller into the default branch, then [request a review](#request-and-result-behavior).
 
 The caller must be on the default branch because GitHub dispatches `issue_comment` events from that branch; a caller in an unmerged PR will not run.
 It pins the shared workflow to a full commit SHA, records the release in a version comment, and forwards only `CSCS_INFERENCE_KEY`.
 Do not replace that explicit secret mapping with `secrets: inherit`.
 
-### Project instructions
+### Review configuration
 
-Add optional review-specific guidance at `.github/cscs-review.md` on the consumer's default branch.
-For example:
+Add optional `.github/cscs-review.yml` on the consumer's default branch:
 
-```markdown
-# Project review guidance
-
-Prioritize correctness of halo exchanges and asynchronous buffer lifetimes.
-Report performance concerns only with a concrete affected code path.
+```yaml
+allow-web: false
+instructions-path: .github/cscs-review.md
+references:
+  - url: https://github.com/eth-cscs/stackinator.git
+    ref: main
+  - url: https://gitlab.example.org/team/schemas.git
+    ref: refs/tags/v1
+    mount-path: /references/schemas
 ```
 
-The reviewer also loads optional root `AGENTS.md` as general repository guidance.
-To select another review file, add this input to the caller's existing `jobs.review` invocation:
+All fields are optional.
+Without configuration, web tools are disabled and no review-specific instructions or references are selected.
+A present file must contain a YAML mapping; `{}` selects these defaults.
+Unknown fields, duplicate keys, and incorrect types stop preparation.
+
+To require another configuration file, add this input to the caller's `jobs.review` invocation:
 
 ```yaml
     with:
-      review-instructions-path: "docs/review.md"
+      config-path: rules/review.yml
 ```
 
-If `jobs.review` already has a `with` block, add `review-instructions-path` inside it alongside existing inputs such as `allow-web`.
-Otherwise, add the block shown above.
-An omitted or empty `review-instructions-path` selects the default file; a nonempty value replaces it with a required file.
-It does not replace `AGENTS.md`.
-Missing optional files are skipped, but a missing explicit replacement or an invalid present file stops preparation.
-
-Both files come from the default branch, never from the PR head.
-Paths must be printable and repository-relative, without absolute paths or parent traversal.
+An omitted or empty `config-path` discovers the optional default; a nonempty value requires that file.
+Configuration and selected instruction files come from the default branch, not the PR head.
+Their paths must be printable and repository-relative without parent traversal.
 Files must be readable UTF-8 regular files within that checkout.
-Symlinks to internal regular files are allowed; broken, looping, or escaping symlinks fail.
+Internal symlinks are allowed; broken, looping, or escaping links fail.
 
+### Project instructions
+
+`instructions-path` selects one Markdown file.
+Omitting it or setting it to an empty string selects no review-specific file; `.github/cscs-review.md` is not discovered automatically.
+Write project-specific review rules in that file, not inside the YAML.
+Instructions can refer to supplied paths such as `/references/schemas`.
+
+General repository guidance uses the first existing file in this order: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`.
+An invalid selected file fails preparation rather than falling back to another source.
+Nested instruction discovery and tool-specific rule imports are not supported.
+Selected contents are preserved; a file selected as both general and review-specific guidance appears only once with review-specific priority.
 Conflict priority is review-specific instructions, then general repository guidance, then default reviewer guidance.
 This defines model behavior, not a guarantee of compliance.
 Runtime controls are independent of these instructions.
 
+### Reference material
+
+Each `references` entry requires an anonymous HTTPS Git `url` and a `ref`.
+GitHub, GitLab, and other Git hosts are supported; credentials, SSH URLs, URL queries, and fragments are rejected.
+`ref` accepts a lowercase full 40-character commit SHA, branch, or tag.
+Qualify a name as `refs/heads/name` or `refs/tags/name` if a branch and tag share it; revision expressions such as `main~3` are rejected.
+Branches and tags are resolved for each review, so they can advance between runs.
+
+Snapshots use depth 1, contain no `.git` directory, and are mounted read-only.
+Submodules and Git LFS objects are not fetched.
+An omitted `mount-path` uses `/references/<hostname>/<repository-path>` without a trailing `.git`.
+Custom paths must be strictly below `/references`, use letters, digits, `.`, `_`, or `-` in each component, and must not contain traversal or overlap another destination.
+Absolute, escaping, broken, or cyclic snapshot symlinks fail preparation.
+Any fetch, validation, or preparation-deadline failure stops the review before inference.
+The context's **Supplied reference material** section records each URL, requested ref, resolved commit, and container path.
+That list contains provenance, not review instructions; instruction files inside references are not loaded as project guidance.
+
 ### Web access and private source
 
-Web search and fetch tools are disabled by default.
-To opt in, choose the web-enabled release caller or add `allow-web: true` to the same `with` mapping.
+Set `allow-web: true` in the review YAML to enable search and fetch tools.
 Search uses TinyFish without a separately configured search credential; service availability is best-effort.
 
 Queries and fetched URLs can disclose repository details outside CSCS.
@@ -89,11 +117,11 @@ Disabling web tools does not restrict networking from the agent's shell.
 Approve CSCS inference access and external-data policy before reviewing private source; this is not an exfiltration-proof sandbox.
 Private-fork access depends on organization and fork-network permissions.
 Private-fork and deleted-fork checkouts require a GitHub deployment check.
-Submodules and Git LFS objects are not fetched, and the workflow does not obtain access to other private dependency repositories.
+The workflow does not obtain access to private dependency repositories.
 
 ### Upgrades
 
-To upgrade, download the selected caller from the new release and update the shared-workflow SHA and version comment in `.github/workflows/cscs-review.yml`, preserving optional inputs.
+To upgrade, download the caller from the new release and replace `.github/workflows/cscs-review.yml`, preserving any `config-path` override.
 Review and merge the change.
 The latest-release download URL selects a release; installed callers remain pinned to full SHAs and do not update automatically.
 
@@ -149,10 +177,10 @@ Consult these configuration sources for the current limits:
 
 | Control | Definition |
 | --- | --- |
-| Model/provider selection, agent steps, output-token limits, reasoning effort, provider timeouts | [config/opencode.json](config/opencode.json) |
+| Model/provider selection, agent steps, output-token limits, reasoning effort | [config/opencode.json](config/opencode.json) |
 | Trusted inference upstream and allowed proxy routes | [config/credential-proxy.json](config/credential-proxy.json) |
-| Phase deadlines, startup overhead, termination grace | [config/limits.json](config/limits.json) |
-| Host execution deadline calculation and progress-reporting interval | [host/run.py](host/run.py) |
+| Runtime timeouts, phase deadlines, termination grace, and progress cadence | [config/limits.json](config/limits.json); [field reference](docs/development.md#runtime-timing-policy) |
+| Timing validation and derived execution/job budgets | [common/limits.py](common/limits.py) |
 | GitHub job timeouts and artifact retention | [.github/workflows/review-worker.yml](.github/workflows/review-worker.yml) |
 
 Agent `steps` count model iterations, not tool calls or total API requests.

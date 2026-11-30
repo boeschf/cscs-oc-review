@@ -19,7 +19,7 @@ TOKEN = "test-only-not-a-real-github-token"
 ASSET_PATH = BASE + "/releases/123/assets?name=cscs-review.yml"
 JSON_PATH = BASE + "/releases"
 RELEASE_TAG = "v1.2.3"
-DOWNLOAD_PATH = f"/{REPOSITORY}/releases/download/{RELEASE_TAG}/cscs-review-web.yml"
+DOWNLOAD_PATH = f"/{REPOSITORY}/releases/download/{RELEASE_TAG}/cscs-review.yml"
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 
 
@@ -97,7 +97,7 @@ def test_binary_upload_reaches_upload_origin_without_byte_corruption(loopback_gi
     """Upload empty and binary assets unchanged to the authenticated upload origin."""
     received, _ = loopback_github
 
-    assert github.upload_asset(ASSET_PATH, body) == {"accepted": True}
+    assert github.upload_asset(ASSET_PATH, body, timeout=7) == {"accepted": True}
 
     assert len(received) == 1
     request = received[0]
@@ -115,7 +115,7 @@ def test_json_requests_remain_on_api_origin(loopback_github, payload):
     """Keep JSON reads and writes on the API origin with the expected body."""
     received, _ = loopback_github
 
-    assert github.github_api(JSON_PATH, payload) == {"accepted": True}
+    assert github.github_api(JSON_PATH, payload, timeout=7) == {"accepted": True}
 
     assert len(received) == 1
     request = received[0]
@@ -144,7 +144,7 @@ def test_authenticated_redirects_never_reach_the_destination(loopback_github, st
 
     send = github.upload_asset if isinstance(payload, bytes) else github.github_api
     with pytest.raises(ValueError, match="redirects are not allowed"):
-        send(path, payload)
+        send(path, payload, timeout=7)
 
     # A redirect would reach this same loopback server even for the hostile host.
     # Observing only the initial request proves no credentials reached the target.
@@ -158,11 +158,11 @@ def test_public_asset_redirects_preserve_bytes_without_forwarding_credentials(lo
     """Follow public HTTPS redirects without adding credentials or changing asset bytes."""
     received, responses = loopback_github
     path = DOWNLOAD_PATH
-    body = b"# published caller\r\nallow-web: true\n"
+    body = b"# published caller\r\nconfig-path: rules/review.yml\n"
     responses[path] = (status, {"Location": "https://release-assets.githubusercontent.com/caller"}, b"")
     responses["/caller"] = (200, {}, body)
 
-    assert post_release.download_caller(RELEASE_TAG) == body
+    assert post_release.download_caller(RELEASE_TAG, timeout=7) == body
 
     assert [item["headers"]["host"] for item in received] == [
         "github.com", "release-assets.githubusercontent.com",
@@ -184,7 +184,7 @@ def test_public_asset_redirect_cannot_downgrade_https_or_include_credentials(
     responses[path] = (302, {"Location": destination}, b"")
 
     with pytest.raises(ValueError, match="HTTPS without credentials"):
-        post_release.download_caller(RELEASE_TAG)
+        post_release.download_caller(RELEASE_TAG, timeout=7)
 
     assert len(received) == 1
     assert "authorization" not in received[0]["headers"]
@@ -197,7 +197,7 @@ def test_oversized_public_asset_fails_instead_of_truncating_the_caller(loopback_
     responses[path] = (200, {}, b"x" * (post_release.MAX_CALLER_BYTES + 1))
 
     with pytest.raises(ValueError, match="size limit"):
-        post_release.download_caller(RELEASE_TAG)
+        post_release.download_caller(RELEASE_TAG, timeout=7)
 
 
 @pytest.mark.parametrize("send,payload", [
@@ -209,7 +209,7 @@ def test_authenticated_transport_rejects_nonrelative_paths(loopback_github, send
     """Reject absolute or ambiguous request paths before sending authentication."""
     received, _ = loopback_github
     with pytest.raises(ValueError):
-        send(path, payload)
+        send(path, payload, timeout=7)
     assert received == []
 
 
@@ -217,16 +217,61 @@ def test_json_api_cannot_implicitly_route_byte_payloads_to_uploads(loopback_gith
     """Require the explicit upload operation for binary payloads."""
     received, _ = loopback_github
     with pytest.raises(TypeError):
-        github.github_api(JSON_PATH, b"not JSON")
+        github.github_api(JSON_PATH, b"not JSON", timeout=7)
     assert received == []
 
 
 def test_api_reads_the_current_token_for_each_request(loopback_github, monkeypatch):
     """Use a rotated GH_TOKEN on the next request instead of retaining the old value."""
     received, _ = loopback_github
-    github.github_api(JSON_PATH)
+    github.github_api(JSON_PATH, timeout=7)
     monkeypatch.setenv("GH_TOKEN", "rotated-test-token")
-    github.github_api(JSON_PATH)
+    github.github_api(JSON_PATH, timeout=7)
     assert [item["headers"]["authorization"] for item in received] == [
         "Bearer " + TOKEN, "Bearer rotated-test-token",
     ]
+
+
+@pytest.mark.parametrize(("send", "args", "expected"), [
+    (github.github_api, (JSON_PATH, {"draft": True}), {"accepted": True}),
+    (github.upload_asset, (ASSET_PATH, b"caller bytes"), {"accepted": True}),
+    (post_release.download_caller, (RELEASE_TAG,), b'{"accepted": true}'),
+], ids=["json-api", "asset-upload", "public-download"])
+def test_transport_forwards_timeout_and_bounds_public_reads(monkeypatch, send, args, expected):
+    """Forward explicit timeouts and bound anonymous asset reads without adding credentials."""
+    public = send is post_release.download_caller
+
+    class Response:
+        """Return controlled bytes while checking whether the caller bounds its read."""
+
+        def __enter__(self):
+            """Expose the response inside the transport's context manager."""
+            return self
+
+        def __exit__(self, *args):
+            """Release the response; exceptions must propagate to the test."""
+
+        def read(self, size=None):
+            """Require a bounded public download; authenticated JSON reads remain unbounded."""
+            assert size == (post_release.MAX_CALLER_BYTES + 1 if public else None)
+            return b'{"accepted": true}'
+
+    class Opener:
+        """Check socket timeouts and the public asset request before returning bytes."""
+
+        def open(self, request, *, timeout):
+            """Require the selected timeout and an anonymous GET for public downloads."""
+            assert timeout == 13
+            if public:
+                assert request.full_url == "https://github.com" + DOWNLOAD_PATH
+                assert request.get_method() == "GET"
+                assert {name.lower() for name, _ in request.header_items()} == {"user-agent"}
+            return Response()
+
+    def opener(handler):
+        """Replace network access with the shared controlled response."""
+        return Opener()
+
+    monkeypatch.setenv("GH_TOKEN", TOKEN)
+    monkeypatch.setattr(github.urllib.request, "build_opener", opener)
+    assert send(*args, timeout=13) == expected
