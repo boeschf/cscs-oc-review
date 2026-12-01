@@ -31,7 +31,7 @@ download_checked() {
 
 cleanup() {
     # Remove only this invocation's storage, including subordinate-ID-owned files.
-    local original=$? cleanup_status=0
+    local original=$? cleanup_status=0 storage_ready=1
     trap - EXIT INT TERM HUP
     set +e
     if [[ -n ${private_root:-} ]]; then
@@ -56,14 +56,11 @@ cleanup() {
             # Reset is the last Podman command: it shuts down the engine before
             # deleting image storage, rather than deleting files beneath a live CLI.
             podman --root "$private_root/graphroot" --runroot "$private_root/runroot" \
-                system reset --force || cleanup_status=1
+                system reset --force || { cleanup_status=1; storage_ready=0; }
         fi
-        # Reset removes mapped image storage; remaining runtime/tool files are host-owned.
-        if [[ ${podman_started:-0} != 1 || (
-            ! -e "$private_root/graphroot" && ! -e "$private_root/runroot"
-        ) ]]; then
-            rm -rf -- "$private_root" || cleanup_status=1
-        else
+        # Podman shutdown can leave host-owned storage metadata. Test deletion,
+        # not directory absence; mapped data left by a failed reset still fails rm.
+        if [[ $storage_ready != 1 ]] || ! rm -rf -- "$private_root"; then
             printf 'ERROR: retained private runtime for cleanup: %s\n' "$private_root" >&2
             cleanup_status=1
         fi

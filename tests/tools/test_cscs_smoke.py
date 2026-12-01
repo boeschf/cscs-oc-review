@@ -47,6 +47,9 @@ if [[ $1 == --root ]]; then
     # Podman reset can report an error but still exit zero; storage must be checked.
     [[ $FAILURE != reset ]] || exit 0
     IN_NAMESPACE=1 rm -rf -- "$PRIVATE_ROOT/graphroot" "$PRIVATE_ROOT/runroot"
+    # Shutdown may recreate ordinary metadata after removing mapped image data.
+    mkdir -p "$PRIVATE_ROOT/graphroot" "$PRIVATE_ROOT/runroot"
+    echo state > "$PRIVATE_ROOT/graphroot/storage.lock"
     exit 0
 fi
 if [[ $1 == unshare ]]; then
@@ -69,8 +72,8 @@ exec "$REAL_FINDMNT" --fstab --tab-file "$MOUNT_TABLE" "$@"
 printf '%s\\n' "${@: -1}" >> "$UNMOUNTED"
 ''')
     executable(binaries / "rm", '''
-# Storage must never be removed outside the namespace that owns its mapped IDs.
-if [[ ${IN_NAMESPACE:-0} != 1 && -e "$PRIVATE_ROOT/graphroot" ]]; then
+# Podman must remove mapped image data before host-side workspace deletion.
+if [[ ${IN_NAMESPACE:-0} != 1 && -e "$PRIVATE_ROOT/graphroot/payload" ]]; then
     echo 'unsafe host-side storage removal' >&2
     exit 99
 fi
