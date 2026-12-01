@@ -22,7 +22,6 @@ jobs:
     # This event and token belong to the consumer, even though the workflow is shared.
     # Only Conversation commands from a human can allocate an authorization runner.
     if: >-
-      github.repository_owner == 'eth-cscs' &&
       github.event_name == 'issue_comment' &&
       github.event.action == 'created' &&
       github.event.issue.pull_request &&

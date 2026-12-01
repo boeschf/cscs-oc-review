@@ -13,7 +13,7 @@ Install a small caller workflow that invokes [.github/workflows/review.yml](.git
 
 ### Requirements
 
-- The consumer must belong to `eth-cscs` and use GitHub.com.
+- The consumer must use GitHub.com; repositories may belong to any organization or personal account.
   Public and private repositories can use the public shared workflows, subject to organization and repository Actions policies.
 - Allow the caller's `contents: read` and `pull-requests: write` token permissions.
 - Provide a `CSCS_INFERENCE_KEY` Actions secret at repository level or grant access to an organization secret.
