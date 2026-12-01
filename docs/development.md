@@ -124,6 +124,7 @@ The bootstrap installs checksum-pinned AMD64 `crun` and `uv` binaries and a mana
 Container storage and tool caches remain private and node-local.
 The Slurm memory request includes VFS image extraction and container copies, including filesystem data when node-local storage is tmpfs.
 The bootstrap disables container cgroups, maps container UID 1000 to the execution account, and uses pod networking instead of a veth bridge.
+Cleanup resets only the job's explicitly configured Podman storage before removing the private workspace.
 The workflow retains logs and a JUnit report under `smoke-review-runtime/`; inspect prerequisite failures there before changing the runtime configuration.
 This verifies the CI account and pinned AMD64 images, unlike a local ARM64 candidate test on Daint.
 

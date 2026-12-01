@@ -20,9 +20,9 @@ def executable(path, body):
 
 
 @pytest.mark.parametrize("original", [0, 23])
-@pytest.mark.parametrize("failure", ["none", "mounts", "namespace"])
+@pytest.mark.parametrize("failure", ["none", "mounts", "namespace", "reset"])
 def test_cleanup_preserves_status_and_namespace_boundary(tmp_path, original, failure):
-    """Delete private storage despite mount-discovery failure; retain it if userns entry fails."""
+    """Let Podman remove mapped storage, preserve failures, and retain incomplete resets."""
     private = tmp_path / "private"
     for name in ("graphroot", "runroot", "runtime/netns/fixture", "tmp", "home"):
         directory = private / name
@@ -39,12 +39,27 @@ def test_cleanup_preserves_status_and_namespace_boundary(tmp_path, original, fai
     binaries = tmp_path / "bin"
     binaries.mkdir()
     executable(binaries / "podman", '''
+if [[ $1 == --root ]]; then
+    [[ $2 == "$PRIVATE_ROOT/graphroot" && $3 == --runroot && $4 == "$PRIVATE_ROOT/runroot" ]] || exit 99
+    shift 4
+    [[ $* == 'system reset --force' ]] || exit 99
+    [[ $FAILURE != namespace ]] || exit 7
+    # Podman reset can report an error but still exit zero; storage must be checked.
+    [[ $FAILURE != reset ]] || exit 0
+    IN_NAMESPACE=1 rm -rf -- "$PRIVATE_ROOT/graphroot" "$PRIVATE_ROOT/runroot"
+    exit 0
+fi
 if [[ $1 == unshare ]]; then
     [[ $FAILURE != namespace ]] || exit 7
     shift
-    export IN_NAMESPACE=1
-    exec "$@"
+    status=0
+    IN_NAMESPACE=1 "$@" || status=$?
+    # Model host-owned state left after the namespace command returns.
+    mkdir -p "$PRIVATE_ROOT/runroot" "$PRIVATE_ROOT/runtime/libpod"
+    echo state > "$PRIVATE_ROOT/runtime/libpod/state"
+    exit "$status"
 fi
+exit 99
 ''')
     executable(binaries / "findmnt", '''
 [[ $FAILURE != mounts ]] || exit 7
@@ -77,12 +92,12 @@ exit "$ORIGINAL"
     })
     assert result.returncode == (original or int(failure != "none")), result.stderr
     assert sentinel.read_text() == "unrelated data\n"
-    if failure == "namespace":
+    if failure in {"namespace", "reset"}:
         assert (private / "graphroot/payload").read_text() == "private data\n"
         assert "retained private runtime" in result.stderr
     else:
         assert not private.exists(), result.stderr
-    if failure == "none":
+    if failure in {"none", "reset"}:
         assert unmounted.read_text().splitlines() == [str(target) for target in reversed(targets[:2])]
     else:
         assert not unmounted.exists()

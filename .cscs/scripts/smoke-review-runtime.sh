@@ -34,8 +34,6 @@ cleanup() {
     set +e
     if [[ -n ${private_root:-} ]]; then
         if [[ ${podman_started:-0} == 1 ]]; then
-            podman pod rm --all --force || cleanup_status=1
-            podman rm --all --force || cleanup_status=1
             # Rootless Podman can leave netns bind mounts in its mount namespace.
             # Only mounts below our private XDG_RUNTIME_DIR may be detached.
             podman unshare /bin/bash --noprofile --norc -c '
@@ -51,16 +49,16 @@ cleanup() {
                 else
                     status=1
                 fi
-                # Attempt every teardown step even if mount discovery or unmounting failed.
-                podman system migrate || status=1
-                rm -rf -- "$root/graphroot" "$root/runroot" "$root/runtime" "$root/tmp" || status=1
                 exit "$status"
             ' smoke-cleanup "$private_root" || cleanup_status=1
+            # Reset is the last Podman command: it shuts down the engine before
+            # deleting image storage, rather than deleting files beneath a live CLI.
+            podman --root "$private_root/graphroot" --runroot "$private_root/runroot" \
+                system reset --force || cleanup_status=1
         fi
-        # Never retry subordinate-ID storage deletion outside its user namespace.
+        # Reset removes mapped image storage; remaining runtime/tool files are host-owned.
         if [[ ${podman_started:-0} != 1 || (
-            ! -e "$private_root/graphroot" && ! -e "$private_root/runroot" &&
-            ! -e "$private_root/runtime" && ! -e "$private_root/tmp"
+            ! -e "$private_root/graphroot" && ! -e "$private_root/runroot"
         ) ]]; then
             rm -rf -- "$private_root" || cleanup_status=1
         else
