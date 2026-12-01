@@ -9,7 +9,8 @@ smoke-review-runtime:
   stage: smoke
   extends: .baremetal-runner-eiger-zen2
   resource_group: review-runtime-smoke
-  timeout: 20 minutes
+  # Include Slurm queue wait; allocated-node execution stays limited to 15 minutes.
+  timeout: 2 hours
   variables:
     GIT_STRATEGY: clone
     SLURM_JOB_NUM_NODES: '1'
