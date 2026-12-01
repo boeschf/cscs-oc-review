@@ -193,6 +193,7 @@ Inspection stopped by a deadline, iteration limit, or token truncation can final
 Other inspection errors and all finalization failures produce no publishable fallback.
 
 The runner logs progress counts, tool summaries, and the current phase, not model text or tool arguments.
+Failed reviews report a fixed failure reason in the Actions log, an error annotation, and the job summary; provider error text remains in the diagnostic artifact.
 Workflow runs retain these artifacts:
 
 | Artifact | Contents |

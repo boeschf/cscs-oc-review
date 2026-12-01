@@ -193,11 +193,13 @@ jobs:
 
       # Record step outcomes even if run.py did not create diagnostics.
       # Never upload prepared context, raw events, or stderr.
+      # Report fixed failure reasons in Actions; provider error text remains in the diagnostic artifact.
       - name: Record sanitized diagnostic outcomes
         if: ${{ always() }}
         env:
           REVIEW_OUTCOME: ${{ steps.reviewer.outcome }}
           EXTRACT_OUTCOME: ${{ steps.extract.outcome }}
+          REVIEW_JOB_STATUS: ${{ job.status }}
         run: |
           python3 - <<'PY'
           import json
@@ -212,6 +214,15 @@ jobs:
               diagnostic[key] = outcome if outcome in outcomes else "not_started"
           path.parent.mkdir(parents=True, exist_ok=True)
           path.write_text(json.dumps(diagnostic, sort_keys=True) + "\n")
+          if os.environ["REVIEW_JOB_STATUS"] == "failure":
+              reason = diagnostic.get("failure_reason") or (
+                  "Review output validation failed; no review was published."
+                  if diagnostic["extraction_step"] == "failure"
+                  else "Review setup or artifact handling failed; see the failed step.")
+              print(f"::error::{reason}")
+              with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+                  summary.write("## CSCS review failed\n\n" + reason
+                                + "\n\nSee `opencode-review-diagnostics` for details.\n")
           PY
 
       # Retain sanitized diagnostics after setup, inference, or extraction failure.

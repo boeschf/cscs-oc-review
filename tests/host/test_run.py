@@ -182,6 +182,8 @@ def test_progress_summarizes_final_errors_without_exposing_unknown_fields(tmp_pa
     ({"type": "provider.transport",
       "message": "Timed out waiting for response headers"}, None, "response_headers"),
     ({"type": "provider.transport", "message": "Response chunk timeout"}, None, "response_chunk"),
+    ({"type": "provider.transport", "status": 200,
+      "message": "Timed out waiting for response data"}, 200, "response_chunk"),
     ({"type": "TimeoutError", "message": "Request failed"}, None, "unspecified"),
     ({"type": "provider.api", "status": 504}, 504, "http_status"),
     ({"type": "provider.api", "status": 413, "message": "Request too large"}, 413, "not_reported"),
@@ -332,6 +334,29 @@ def test_runner_retains_private_events_and_sanitized_diagnostics(
     assert stderr_path.stat().st_mode & 0o777 == 0o600
     captured = capfd.readouterr()
     assert "private" not in raw + captured.out + captured.err
+
+
+def test_provider_timeout_reports_a_safe_reason_without_logging_provider_text(
+        tmp_path, review_inputs, runner, monkeypatch, capfd, engine_factory):
+    """Explain a failed stream publicly while retaining provider text only in diagnostics."""
+    marker = "private response marker ::error::FORGED_ANNOTATION"
+    engine, _ = engine_factory(exit_code=1, events=(
+        {"type": "review_phase", "phase": "inspection", "state": "start"},
+        {"type": "error", "error": {
+            "type": "provider.transport", "status": 200,
+            "message": "Timed out waiting for response data; " + marker,
+        }},
+    ))
+    monkeypatch.setenv("CSCS_INFERENCE_KEY", "local-reporting-test")
+    with pytest.raises(ValueError, match="inference response data") as failure:
+        runner.run_review(engine=str(engine), image="unused", proxy_image="unused", **review_inputs)
+    diagnostic = json.loads((tmp_path / "events.diagnostics.json").read_text())
+    assert diagnostic["errors"][0]["timeout"] == "response_chunk"
+    assert marker in diagnostic["errors"][0]["message"]
+    assert "response data" in diagnostic["failure_reason"]
+    assert "HTTP 200" in diagnostic["failure_reason"]
+    captured = capfd.readouterr()
+    assert marker not in captured.out + captured.err + str(failure.value) + diagnostic["failure_reason"]
 
 
 def test_hanging_reviewer_is_killed_and_container_cleanup_is_bounded(

@@ -14,14 +14,15 @@ from tests.host.helpers import commit, git
 @pytest.fixture
 def engine_factory(tmp_path):
     """Create an engine that tracks resources and emits private reviewer events."""
-    def create(*, exit_code=0, hang=False):
+    def create(*, exit_code=0, hang=False, events=()):
         """Write a controllable engine executable and its run-resource ledger."""
         engine = tmp_path / "engine"
         state = tmp_path / "engine-state.json"
         state.write_text(json.dumps({"containers": {}, "network": False, "calls": []}))
         engine.write_text(
             f"#!{sys.executable}\n"
-            f"STATE = {str(state)!r}\nEXIT_CODE = {exit_code!r}\nHANG = {hang!r}\n" + '''
+            f"STATE = {str(state)!r}\nEXIT_CODE = {exit_code!r}\nHANG = {hang!r}\n"
+            f"EXTRA_EVENTS = {tuple(events)!r}\n" + '''
 import json, pathlib, signal, sys, time
 path = pathlib.Path(STATE)
 state = json.loads(path.read_text())
@@ -45,6 +46,8 @@ elif args[0] == 'run':
         print(json.dumps({'type': 'reasoning', 'text': 'private model marker'}), flush=True)
         print(json.dumps({'type': 'private event marker'}), flush=True)
         print('private stderr credential marker', file=sys.stderr, flush=True)
+        for event in EXTRA_EVENTS:
+            print(json.dumps(event), flush=True)
         if HANG:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             while True:

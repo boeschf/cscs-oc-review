@@ -69,7 +69,7 @@ def _error_detail(error, phase, secrets):
     if any(word in description for word in ("timed out", "timeout", "deadline exceeded")):
         if "response headers" in description:
             timeout = "response_headers"
-        elif "chunk" in description:
+        elif "chunk" in description or "response data" in description:
             timeout = "response_chunk"
         elif "response to complete" in description:
             timeout = "response_complete"
@@ -82,6 +82,34 @@ def _error_detail(error, phase, secrets):
         "message": message[:_ERROR_MESSAGE_LIMIT],
         "message_truncated": len(message) > _ERROR_MESSAGE_LIMIT,
     }
+
+
+def _failure_reason(diagnostic):
+    """Describe a failure using fixed labels and HTTP status, never provider or model text."""
+    failure = diagnostic.get("failure")
+    errors = diagnostic.get("errors", [])
+    if failure == "reviewer_exit" and errors:
+        error = errors[-1]
+        reason = {
+            "response_headers": "Timed out waiting for inference response headers.",
+            "response_chunk": "Timed out waiting for inference response data (stream idle timeout).",
+            "response_complete": "The inference request exceeded its total response timeout.",
+            "http_status": "The inference endpoint returned an HTTP timeout.",
+            "unspecified": "The reviewer reported a timeout.",
+        }.get(error["timeout"], "The reviewer reported an error.")
+        if error["http_status"] is not None:
+            reason += f" HTTP {error['http_status']}."
+        return reason
+    return {
+        "timeout": "The review exceeded its execution deadline.",
+        "interrupted": "The review was interrupted.",
+        "proxy_setup": "Credential proxy startup failed.",
+        "cleanup_failed": "Review container or network cleanup failed.",
+        "checkout_changed": "The source checkout changed during review.",
+        "checkout_check_error": "The source checkout integrity check failed.",
+        "runner_error": "Reviewer process execution failed.",
+        "reviewer_exit": "The reviewer exited without a reported provider error.",
+    }.get(failure, "The review did not complete.")
 
 
 def _tool_result(part):
@@ -208,7 +236,9 @@ def _stop_process(process, grace):
 
 
 def _write_diagnostic(path, diagnostic):
-    """Persist diagnostics in an owner-private artifact, never the public log."""
+    """Persist owner-private diagnostics with a fixed-label failure reason."""
+    if diagnostic.get("status") == "failed":
+        diagnostic["failure_reason"] = _failure_reason(diagnostic)
     with path.open("w", encoding="utf-8") as output:
         os.fchmod(output.fileno(), 0o600)
         json.dump(diagnostic, output, sort_keys=True)
@@ -381,7 +411,8 @@ def run_review(engine, image, checkout, context, events, instructions, config_di
                       f"stdout={os.fstat(output.fileno()).st_size} bytes", flush=True)
             if diagnostic["exit_code"]:
                 diagnostic["failure"] = "reviewer_exit"
-                raise ValueError(f"isolated reviewer failed (exit {diagnostic['exit_code']})")
+                raise ValueError(f"isolated reviewer failed (exit {diagnostic['exit_code']}): "
+                                 + _failure_reason(diagnostic))
             diagnostic["status"] = "success"
         except BaseException as error:
             diagnostic["status"] = "failed"
