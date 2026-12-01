@@ -184,6 +184,7 @@ Consult these configuration sources for the current limits:
 | GitHub job timeouts and artifact retention | [.github/workflows/review-worker.yml](.github/workflows/review-worker.yml) |
 
 Agent `steps` count model iterations, not tool calls or total API requests.
+The step allowance is an upper bound; the agent can stop earlier, independently of the phase deadline.
 Output-token limits apply per request, include reasoning, and do not define a review-wide token budget.
 Provider timeouts limit waits for response headers and gaps between response chunks, not the overall duration of an active stream.
 The host execution deadline includes phase deadlines, termination grace, and startup overhead.
