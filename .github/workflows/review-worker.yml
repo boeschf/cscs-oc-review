@@ -24,7 +24,6 @@ jobs:
   # This job does not validate the command or requester permission.
   acknowledge:
     if: >-
-      github.repository_owner == 'eth-cscs' &&
       github.event_name == 'issue_comment' &&
       github.event.action == 'created' &&
       github.event.issue.pull_request

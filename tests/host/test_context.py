@@ -9,7 +9,7 @@ import pytest
 from common.limits import load
 from host import context
 from tests.host.helpers import commit, git
-REPO = "eth-cscs/alps-extended-images"
+REPO = "consumer-org/project"
 HEAD = "a" * 40
 BASE = "b" * 40
 
@@ -42,8 +42,9 @@ def empty_history_api(path, payload=None):
         assert payload is None
         return []
     if path == "/graphql":
+        owner, name = REPO.split("/")
         assert payload["variables"] == {
-            "owner": "eth-cscs", "name": "alps-extended-images", "number": 17, "cursor": None}
+            "owner": owner, "name": name, "number": 17, "cursor": None}
         return {"data": {"repository": {"pullRequest": {"reviewThreads": {
             "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}}
     pytest.fail(f"unexpected history API request: {path}")
@@ -64,7 +65,7 @@ def prepare(payload=None, response=None, permission="write"):
 
 
 def test_prepare_conversation_request():
-    """Prepare validated target metadata and complete empty review history for an authorized command."""
+    """Authorize an external consumer and prepare validated metadata with complete empty history."""
     result = prepare()
     assert result["pr_number"] == 17
     assert result["head_sha"] == HEAD
