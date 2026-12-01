@@ -518,7 +518,8 @@ def test_native_transport_stops_descendants_before_cleanup(tmp_path, repository,
                 try:
                     state = next(line for line in Path(f"/proc/{processes[key]}/status").read_text().splitlines()
                                  if line.startswith("State:"))
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
+                    # Exit can remove the procfs entry before open or during read.
                     break
                 if state.split()[1] == "Z":
                     break
