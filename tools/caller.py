@@ -66,7 +66,7 @@ def main():
     parser.add_argument(
         "--config-path",
         default="",
-        help="required default-branch YAML config; omitted discovers optional .github/cscs-review.yml",
+        help="required default-branch YAML config; omitted discovers optional .github/cscs-review-config.yml",
     )
     args = parser.parse_args()
     try:

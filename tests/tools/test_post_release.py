@@ -62,7 +62,7 @@ class GitHub(RecordedGitHub):
         self.add_commit(OLDER_SHA, {"VERSION": b"1.2.2\n"})
         released = {
             "VERSION": (version + "\n").encode(), "README.md": b"released\n",
-            ".github/cscs-review.yml": b"allow-web: true\ninstructions-path: rules/review.md\n",
+            ".github/cscs-review-config.yml": b"allow-web: true\ninstructions-path: rules/review.md\n",
         }
         self.add_commit(RELEASE_SHA, released, [OLDER_SHA])
         current = dict(released, **{"README.md": b"default branch advanced\n"})

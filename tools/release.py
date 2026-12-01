@@ -146,7 +146,7 @@ def release_notes(metadata, changes):
         f"`{contract.CALLER_PATH}` in the subscriber repository.\n"
         "Merge it into the default branch.\n"
         f"Configure optional [review settings](https://github.com/{repository}/blob/{revision}/"
-        "README.md#review-configuration) in `.github/cscs-review.yml` on that branch.\n"
+        "README.md#review-configuration) in `.github/cscs-review-config.yml` on that branch.\n"
         "Provide the `CSCS_INFERENCE_KEY` Actions secret, then post `/cscs-review` on a PR.\n"
         "The requester needs repository write access.\n"
         "Installed callers remain SHA-pinned until you update them.\n\n"

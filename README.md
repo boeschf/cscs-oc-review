@@ -44,7 +44,7 @@ Do not replace that explicit secret mapping with `secrets: inherit`.
 
 ### Review configuration
 
-Add optional `.github/cscs-review.yml` on the consumer's default branch:
+Add optional `.github/cscs-review-config.yml` on the consumer's default branch:
 
 ```yaml
 allow-web: false

@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       config-path:
-        description: Default-branch YAML; empty discovers optional .github/cscs-review.yml
+        description: Default-branch YAML; empty discovers optional .github/cscs-review-config.yml
         default: ''
         type: string
     secrets:

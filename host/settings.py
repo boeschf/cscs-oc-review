@@ -10,7 +10,7 @@ from common.serialization import unique_mapping
 from host.files import read_text
 
 
-DEFAULT_PATH = ".github/cscs-review.yml"
+DEFAULT_PATH = ".github/cscs-review-config.yml"
 # Fixed container root; host bundles keep snapshot files in a separate directory.
 REFERENCE_ROOT = "/references"
 SAFE_COMPONENT = re.compile(r"[A-Za-z0-9._-]+\Z")
