@@ -40,6 +40,7 @@ def _run_arguments(arguments):
             translated.extend(arguments[index:])
             break
         option, separator, value = argument.partition("=")
+        # Consume and drop --network-alias; pod creation supplies credential-proxy on loopback.
         if option in {"--network", "--network-alias", "--user"}:
             if not separator:
                 index += 1
