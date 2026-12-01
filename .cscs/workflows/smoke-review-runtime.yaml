@@ -16,7 +16,8 @@ smoke-review-runtime:
     SLURM_JOB_NUM_NODES: '1'
     SLURM_NTASKS: '1'
     SLURM_CPUS_PER_TASK: '4'
-    SLURM_MEM_PER_NODE: '8G'
+    # VFS image layers and container copies can count against the Slurm memory limit.
+    SLURM_MEM_PER_NODE: '32G'
     SLURM_TIMELIMIT: '00:15:00'
   script:
     - bash .cscs/scripts/smoke-review-runtime.sh

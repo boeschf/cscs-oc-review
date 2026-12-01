@@ -1,0 +1,88 @@
+"""Exercise shipped smoke cleanup without Slurm, containers, or privileged mounts."""
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+pytestmark = pytest.mark.skipif(not shutil.which("findmnt"), reason="requires Linux findmnt")
+
+
+def executable(path, body):
+    """Create a private shell fixture replacing one external cleanup operation."""
+    path.write_text("#!/bin/bash\nset -euo pipefail\n" + body)
+    path.chmod(0o700)
+
+
+@pytest.mark.parametrize("original", [0, 23])
+@pytest.mark.parametrize("failure", ["none", "mounts", "namespace"])
+def test_cleanup_preserves_status_and_namespace_boundary(tmp_path, original, failure):
+    """Delete private storage despite mount-discovery failure; retain it if userns entry fails."""
+    private = tmp_path / "private"
+    for name in ("graphroot", "runroot", "runtime/netns/fixture", "tmp", "home"):
+        directory = private / name
+        directory.mkdir(parents=True)
+        (directory / "payload").write_text("private data\n")
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    sentinel = unrelated / "keep"
+    sentinel.write_text("unrelated data\n")
+    table = tmp_path / "mounts"
+    targets = [private / "runtime/netns", private / "runtime/netns/fixture", unrelated]
+    table.write_text("".join(f"none {target} none defaults 0 0\n" for target in targets))
+    unmounted = tmp_path / "unmounted"
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    executable(binaries / "podman", '''
+if [[ $1 == unshare ]]; then
+    [[ $FAILURE != namespace ]] || exit 7
+    shift
+    export IN_NAMESPACE=1
+    exec "$@"
+fi
+''')
+    executable(binaries / "findmnt", '''
+[[ $FAILURE != mounts ]] || exit 7
+exec "$REAL_FINDMNT" --fstab --tab-file "$MOUNT_TABLE" "$@"
+''')
+    executable(binaries / "umount", '''
+printf '%s\\n' "${@: -1}" >> "$UNMOUNTED"
+''')
+    executable(binaries / "rm", '''
+# Storage must never be removed outside the namespace that owns its mapped IDs.
+if [[ ${IN_NAMESPACE:-0} != 1 && -e "$PRIVATE_ROOT/graphroot" ]]; then
+    echo 'unsafe host-side storage removal' >&2
+    exit 99
+fi
+exec "$REAL_RM" "$@"
+''')
+    source = (ROOT / ".cscs/scripts/smoke-review-runtime.sh").read_text()
+    cleanup = re.search(r"^cleanup\(\) \{\n.*?^\}", source, re.M | re.S).group()
+    command = cleanup + '''
+private_root=$PRIVATE_ROOT
+podman_started=1
+trap cleanup EXIT
+exit "$ORIGINAL"
+'''
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, env={
+        "PATH": str(binaries) + os.pathsep + os.defpath,
+        "PRIVATE_ROOT": str(private), "ORIGINAL": str(original), "FAILURE": failure,
+        "MOUNT_TABLE": str(table), "UNMOUNTED": str(unmounted),
+        "REAL_FINDMNT": shutil.which("findmnt"), "REAL_RM": shutil.which("rm"),
+    })
+    assert result.returncode == (original or int(failure != "none")), result.stderr
+    assert sentinel.read_text() == "unrelated data\n"
+    if failure == "namespace":
+        assert (private / "graphroot/payload").read_text() == "private data\n"
+        assert "retained private runtime" in result.stderr
+    else:
+        assert not private.exists(), result.stderr
+    if failure == "none":
+        assert unmounted.read_text().splitlines() == [str(target) for target in reversed(targets[:2])]
+    else:
+        assert not unmounted.exists()

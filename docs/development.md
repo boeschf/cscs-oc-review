@@ -122,7 +122,8 @@ They do not exercise GitHub command authorization or comment publication.
 The CI execution account must support rootless Podman, subordinate UID/GID mappings, and `slirp4netns`.
 The bootstrap installs checksum-pinned AMD64 `crun` and `uv` binaries and a managed Python interpreter in the private job workspace.
 Container storage and tool caches remain private and node-local.
-It disables container cgroups, maps container UID 1000 to the execution account, and uses pod networking instead of a veth bridge.
+The Slurm memory request includes VFS image extraction and container copies, including filesystem data when node-local storage is tmpfs.
+The bootstrap disables container cgroups, maps container UID 1000 to the execution account, and uses pod networking instead of a veth bridge.
 The workflow retains logs and a JUnit report under `smoke-review-runtime/`; inspect prerequisite failures there before changing the runtime configuration.
 This verifies the CI account and pinned AMD64 images, unlike a local ARM64 candidate test on Daint.
 

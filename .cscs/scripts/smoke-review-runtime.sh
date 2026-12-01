@@ -39,21 +39,34 @@ cleanup() {
             # Rootless Podman can leave netns bind mounts in its mount namespace.
             # Only mounts below our private XDG_RUNTIME_DIR may be detached.
             podman unshare /bin/bash --noprofile --norc -c '
-                set -euo pipefail
+                set -uo pipefail
                 root=$1
-                mounts=$(findmnt --list --raw --noheadings --output TARGET | tac)
-                while IFS= read -r target; do
-                    case "$target" in
-                        "$root/runtime/netns"|"$root/runtime/netns/"*) umount --lazy -- "$target" ;;
-                    esac
-                done <<< "$mounts"
-                # Release the private rootless pause process before deleting its state.
-                podman system migrate
-                rm -rf -- "$root/graphroot" "$root/runroot" "$root/runtime" "$root/tmp"
+                status=0
+                if mounts=$(findmnt --raw --noheadings --output TARGET | tac); then
+                    while IFS= read -r target; do
+                        case "$target" in
+                            "$root/runtime/netns"|"$root/runtime/netns/"*) umount --lazy -- "$target" || status=1 ;;
+                        esac
+                    done <<< "$mounts"
+                else
+                    status=1
+                fi
+                # Attempt every teardown step even if mount discovery or unmounting failed.
+                podman system migrate || status=1
+                rm -rf -- "$root/graphroot" "$root/runroot" "$root/runtime" "$root/tmp" || status=1
+                exit "$status"
             ' smoke-cleanup "$private_root" || cleanup_status=1
         fi
-        # A failed namespace setup may leave only ordinary user-owned files.
-        rm -rf -- "$private_root" || cleanup_status=1
+        # Never retry subordinate-ID storage deletion outside its user namespace.
+        if [[ ${podman_started:-0} != 1 || (
+            ! -e "$private_root/graphroot" && ! -e "$private_root/runroot" &&
+            ! -e "$private_root/runtime" && ! -e "$private_root/tmp"
+        ) ]]; then
+            rm -rf -- "$private_root" || cleanup_status=1
+        else
+            printf 'ERROR: retained private runtime for cleanup: %s\n' "$private_root" >&2
+            cleanup_status=1
+        fi
     fi
     if (( cleanup_status != 0 )); then
         printf 'ERROR: private Podman cleanup failed; original exit status: %s\n' "$original" >&2
