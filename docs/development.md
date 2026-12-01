@@ -113,7 +113,7 @@ Restrict the pipeline's trusted users to maintainers, then post this comment on 
 cscs-ci run review-runtime-smoke
 ```
 
-The workflow uses Eiger's x86_64 bare-metal runner and the image digests from `review-worker.yml`.
+The workflow uses Beverin's x86_64 `mi300` bare-metal runner and the image digests from `review-worker.yml`.
 It runs the existing deterministic container tests through a test-only rootless Podman adapter.
 The tests use a local HTTPS provider and fake credentials; do not configure inference or GitHub secrets for this pipeline.
 They check proxy authentication, streaming, credential separation, source/reference write rejection, both review phases, and resource cleanup.

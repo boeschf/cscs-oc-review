@@ -64,13 +64,13 @@ run_smoke() {
     trap 'exit 129' HUP
     private_root=
     podman_started=0
-    [[ $(uname -m) == x86_64 ]] || fail 'This smoke requires native x86_64 Eiger nodes; ARM tool copies are unsupported.'
+    [[ $(uname -m) == x86_64 ]] || fail 'This smoke requires native x86_64 nodes for the pinned reviewer image.'
     (( EUID != 0 )) || fail 'Run as an ordinary Slurm user; rootful Podman is not supported.'
     [[ -f tests/host/test_proxy_integration.py && -f .github/workflows/review-worker.yml ]] \
         || fail 'Invoke bash .cscs/scripts/smoke-review-runtime.sh from the repository root.'
     local tool
     for tool in podman crun openssl git curl sha256sum tar findmnt umount slirp4netns newuidmap newgidmap; do
-        command -v "$tool" >/dev/null || fail "Missing native $tool on PATH. Ask the Eiger administrator to provide it; no privileged or copied ARM fallback is supported."
+        command -v "$tool" >/dev/null || fail "Missing native $tool on PATH. Ask the cluster administrator to provide it; no privileged or copied ARM fallback is supported."
     done
     case $(findmnt --noheadings --output FSTYPE --target /tmp) in
         tmpfs|xfs|ext4|btrfs) ;;
@@ -142,7 +142,7 @@ EOF
 
     podman_started=1
     podman info --format json > "$TMPDIR/podman-info.json" \
-        || fail 'Native rootless Podman initialization failed. Check unprivileged user namespaces, /etc/subuid, /etc/subgid, newuidmap/newgidmap and native crun on Eiger.'
+        || fail 'Native rootless Podman initialization failed. Check unprivileged user namespaces, /etc/subuid, /etc/subgid, newuidmap/newgidmap and native crun.'
     python - "$TMPDIR/podman-info.json" "$artifact_dir/runtime.json" "$private_root" <<'PY'
 import json
 from pathlib import Path

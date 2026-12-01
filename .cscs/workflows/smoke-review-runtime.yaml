@@ -7,7 +7,7 @@ stages: [smoke]
 # A trusted user's `cscs-ci run review-runtime-smoke` comment is the manual gate.
 smoke-review-runtime:
   stage: smoke
-  extends: .baremetal-runner-eiger-zen2
+  extends: .baremetal-runner-beverin-mi300
   resource_group: review-runtime-smoke
   # Include Slurm queue wait; allocated-node execution stays limited to 15 minutes.
   timeout: 2 hours
