@@ -34,6 +34,7 @@ def runtime(tmp_path, monkeypatch, runner):
     environment = worker["jobs"]["review"]["env"]
     proxy_image = environment["CREDENTIAL_PROXY_IMAGE"]
     image = os.environ.get("REVIEW_CONTAINER_TEST_IMAGE", environment["OPENCODE_REVIEW_IMAGE"])
+    monkeypatch.setenv("REVIEW_CONTAINER_TEST_IMAGE", image)
     for selected in (proxy_image, image):
         available = subprocess.run([engine, "image", "inspect", selected], capture_output=True, timeout=30)
         if available.returncode:

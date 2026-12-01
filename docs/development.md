@@ -104,6 +104,27 @@ A Podman adapter can exercise the containers on a private shared network, but do
 Changes to image inputs require a candidate rebuild before container testing.
 See [image publication](releases.md#image-publication) before changing a production pin.
 
+### CSCS-CI smoke test
+
+Register [.cscs/workflows/smoke-review-runtime.yaml](../.cscs/workflows/smoke-review-runtime.yaml) as `review-runtime-smoke` in the upstream CSCS-CI project.
+Restrict the pipeline's trusted users to maintainers, then post this comment on the PR:
+
+```text
+cscs-ci run review-runtime-smoke
+```
+
+The workflow uses Eiger's x86_64 bare-metal runner and the image digests from `review-worker.yml`.
+It runs the existing deterministic container tests through a test-only rootless Podman adapter.
+The tests use a local HTTPS provider and fake credentials; do not configure inference or GitHub secrets for this pipeline.
+They check proxy authentication, streaming, credential separation, source/reference write rejection, both review phases, and resource cleanup.
+They do not exercise GitHub command authorization or comment publication.
+
+The CI execution account must support rootless Podman, subordinate UID/GID mappings, `crun`, and `slirp4netns`.
+The bootstrap keeps container storage and tool caches private and node-local.
+It disables container cgroups, maps container UID 1000 to the execution account, and uses pod networking instead of a veth bridge.
+The workflow retains logs and a JUnit report under `smoke-review-runtime/`; inspect prerequisite failures there before changing the runtime configuration.
+This verifies the CI account and pinned AMD64 images, unlike a local ARM64 candidate test on Daint.
+
 ## Source conventions
 
 Document every retained function, including test helpers and nested callbacks, with its purpose, inputs, or failure contract.
