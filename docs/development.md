@@ -6,7 +6,7 @@
 | --- | --- |
 | `common/` | GitHub transport/pagination, identifiers, relative paths, strict mapping construction, and shared timing validation |
 | `host/` | Consumer settings, instruction/context preparation, reference snapshots, container lifecycle, progress, and extraction |
-| `tools/` | Caller generation and source/post-release preparation |
+| `tools/` | Caller generation, source/post-release preparation, development reviews, and the rootless Podman adapter |
 | `image/` | Container definition, phase runner, entrypoint, and baked reviewer policy |
 | `config/` | Trusted model, execution-limit, and credential-proxy configuration |
 | `tests/common/` | Shared transport, identifier, timing-schema, and workflow-budget contracts |
@@ -99,35 +99,43 @@ REVIEW_CONTAINER_TEST_ENGINE=docker uv run --python 3.12 --with pytest --with-re
 The suite reads both image references from the worker YAML and uses fake HTTPS inference and canary keys to check credentials, read-only source/reference mounts, and reference reads.
 It needs neither a test repository service nor live inference.
 Set `REVIEW_CONTAINER_TEST_IMAGE` to test a locally built reviewer candidate instead of the published pin.
-A Podman adapter can exercise the containers on a private shared network, but does not verify Docker bridge behavior.
 
 Changes to image inputs require a candidate rebuild before container testing.
 See [image publication](releases.md#image-publication) before changing a production pin.
 
-### CSCS-CI smoke test
+## CSCS-CI development review
 
-Register [.cscs/workflows/smoke-review-runtime.yaml](../.cscs/workflows/smoke-review-runtime.yaml) as `review-runtime-smoke` in the upstream CSCS-CI project.
-Restrict the pipeline's trusted users to maintainers, then post this comment on the PR:
+After checking that the candidate code is safe to run with the CI secrets, a trusted maintainer posts this comment on the PR:
 
 ```text
-cscs-ci run review-runtime-smoke
+cscs-ci run dev-review
 ```
 
-The workflow uses Beverin's x86_64 `mi300` bare-metal runner and the image digests from `review-worker.yml`.
-It runs the existing deterministic container tests through a test-only rootless Podman adapter.
-The tests use a local HTTPS provider and fake credentials; do not configure inference or GitHub secrets for this pipeline.
-They check proxy authentication, streaming, credential separation, source/reference write rejection, both review phases, and resource cleanup.
-They do not exercise GitHub command authorization or comment publication.
+The bootstrap derives the PR number from `CI_COMMIT_REF_NAME`, using CSCS-CI's mirrored ref format `__CSCSCI__pr<number>`, and rejects missing or non-PR refs before runtime setup.
+Before inference, the candidate checkout SHA must equal the target PR's current head SHA validated through GitHub's API.
+Consumer settings, selected instruction files, and general repository guidance come from the validated PR snapshot, including changes not merged to the default branch.
+Host implementation, shared configuration, limits, model, and worker image pins come from the matching candidate checkout.
+Production reviews continue to load consumer settings and instructions from the default branch.
+Image changes still require a rebuilt image and candidate digest pin; development review does not build an image.
 
-The CI execution account must support rootless Podman, subordinate UID/GID mappings, and `slirp4netns`.
-The bootstrap installs checksum-pinned AMD64 `crun` and `uv` binaries and a managed Python interpreter in the private job workspace.
+The workflow uses Beverin's x86_64 `mi300` bare-metal runner and rootless Podman.
+The CI account needs native `/usr/bin/python3`, subordinate UID/GID mappings, and `slirp4netns`.
+The bootstrap, [.cscs/scripts/dev-review.sh](../.cscs/scripts/dev-review.sh), forwards only the selected credentials and CI ref and supplies the derived PR number to the driver, without placing credential values in process arguments.
+It installs checksum-pinned AMD64 `crun` and `uv` binaries and a managed Python interpreter.
 Public tool downloads have bounded retries and require the pinned SHA-256 before use.
 Container storage and tool caches remain private and node-local.
-The Slurm memory request includes VFS image extraction and container copies, including filesystem data when node-local storage is tmpfs.
+Node-local storage uses tmpfs, so the Slurm memory request must cover filesystem data, including extracted VFS image layers, container copies, and tool caches.
 The bootstrap disables container cgroups, maps container UID 1000 to the execution account, and uses pod networking instead of a veth bridge.
-Cleanup resets only the job's explicitly configured Podman storage before removing the private workspace.
-The workflow retains logs and a JUnit report under `smoke-review-runtime/`; inspect prerequisite failures there before changing the runtime configuration.
-This verifies the CI account and pinned AMD64 images, unlike a local ARM64 candidate test on Daint.
+Cleanup resets only the job's explicitly configured Podman storage before removing the private workspace; cleanup failure fails the job.
+The Slurm allocation does not change phase or provider limits from `config/limits.json`.
+
+The `dev-review/` artifacts contain `review.md` when available, sanitized `diagnostics.json`, provenance/review status in `result.json`, `review.log`, runtime metadata in `runtime.json`, and the setup/cleanup report in `bootstrap.xml`.
+`result.json` records repository, PR, candidate/reviewed SHAs, and model/image pins.
+Artifacts exclude context, instructions, raw events, provider stderr, proxy configuration, keys, and engine diagnostics; cleanup removes private intermediates.
+The pipeline uses no GitHub write credential and publishes no comments; it does not test production GitHub comment authorization or publication.
+Secrets stay in the upstream CSCS-CI project; forks need no secret configuration.
+Selected candidate host code receives the keys, so run only approved revisions under trusted-maintainer control.
+The credential proxy protects the review agent, not against malicious host code.
 
 ## Source conventions
 

@@ -274,7 +274,7 @@ def run_review(engine, image, checkout, context, events, instructions, config_di
     checkout = Path(checkout).resolve(strict=True)
     context = Path(context).resolve(strict=True)
     events = Path(events).resolve()
-    # The workflow stages the merged consumer default-branch instruction bundle externally.
+    # Callers stage the merged consumer instruction bundle outside the reviewed checkout.
     instructions = Path(instructions).resolve(strict=True)
     if not instructions.is_file():
         raise ValueError("trusted instruction bundle must be a file")
@@ -458,7 +458,7 @@ def main(argv=None):
     parser.add_argument("--proxy-image", required=True, help="digest-pinned credential proxy image")
     parser.add_argument("--checkout", required=True)
     parser.add_argument("--context", required=True)
-    parser.add_argument("--instructions", required=True, help="externally staged consumer default-branch instructions")
+    parser.add_argument("--instructions", required=True, help="externally staged consumer instructions")
     parser.add_argument("--config", required=True, help="trusted reviewer configuration directory outside the PR checkout")
     parser.add_argument("--events", required=True)
     parser.add_argument("--references", help="prepared read-only reference bundle outside the PR checkout")

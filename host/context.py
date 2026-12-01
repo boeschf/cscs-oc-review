@@ -97,8 +97,15 @@ def prepare(event_name, event, repo, api):
     pr_number, trigger = request
     if not has_write_permission(repo, trigger["actor"], api):
         raise ValueError("review command requires repository write permission")
+    return pull_request_metadata(repo, pr_number, trigger, api)
+
+
+def pull_request_metadata(repo, pr_number, trigger, api):
+    """Fetch validated PR metadata and complete history; callers must authorize the trigger first."""
+    repo = repository(repo)
+    pr_number = require_id(pr_number, field="pull request number")
     pr = mapping(api(f"/repos/{repo}/pulls/{pr_number}"))
-    if pr.get("number") != pr_number or pr.get("state") != "open":
+    if require_id(pr.get("number"), field="pull request number") != pr_number or pr.get("state") != "open":
         raise ValueError("pull request is not open or number mismatches")
     head, base = mapping(pr.get("head")), mapping(pr.get("base"))
     # A deleted fork can leave head.repo null; its name is display metadata.
@@ -136,10 +143,16 @@ def validate_metadata(metadata):
     for field in ("title", "body", "url"):
         text(metadata.get(field), field)
     trigger = metadata.get("trigger")
-    if not isinstance(trigger, dict) or trigger.get("event_name") != "issue_comment":
+    if not isinstance(trigger, dict):
         raise ValueError("invalid trigger metadata")
-    for field in ("actor", "comment"):
-        text(trigger.get(field), "trigger " + field)
+    if trigger.get("event_name") == "cscs_ci":
+        if set(trigger) != {"event_name"}:
+            raise ValueError("invalid development trigger metadata")
+    elif trigger.get("event_name") == "issue_comment":
+        for field in ("actor", "comment"):
+            text(trigger.get(field), "trigger " + field)
+    else:
+        raise ValueError("invalid trigger metadata")
 
 
 def stage_instructions(checkout, output, *, instructions_path=""):

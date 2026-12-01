@@ -1,4 +1,4 @@
-"""Read and validate caller-owned review settings from the trusted default branch."""
+"""Read and validate caller-owned review settings from an authorized checkout."""
 
 from pathlib import Path, PurePosixPath
 import re

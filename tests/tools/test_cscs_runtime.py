@@ -1,10 +1,13 @@
-"""Exercise shipped smoke cleanup without Slurm, containers, or privileged mounts."""
+"""Exercise development runtime cleanup without Slurm, containers, or privileged mounts."""
 
+import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -79,7 +82,7 @@ if [[ ${IN_NAMESPACE:-0} != 1 && -e "$PRIVATE_ROOT/graphroot/payload" ]]; then
 fi
 exec "$REAL_RM" "$@"
 ''')
-    source = (ROOT / ".cscs/scripts/smoke-review-runtime.sh").read_text()
+    source = (ROOT / ".cscs/scripts/dev-review.sh").read_text()
     cleanup = re.search(r"^cleanup\(\) \{\n.*?^\}", source, re.M | re.S).group()
     command = cleanup + '''
 private_root=$PRIVATE_ROOT
@@ -104,3 +107,62 @@ exit "$ORIGINAL"
         assert unmounted.read_text().splitlines() == [str(target) for target in reversed(targets[:2])]
     else:
         assert not unmounted.exists()
+
+
+@pytest.fixture
+def handoff():
+    """Extract the shipped environment handoff without starting tools, containers, or inference."""
+    source = (ROOT / ".cscs/scripts/dev-review.sh").read_text()
+    return re.search(r"<<'PY'\n(.*?)\nPY\n", source, re.S).group(1)
+
+
+@pytest.mark.parametrize("ref,number", [("__CSCSCI__pr5", "5"), ("__CSCSCI__pr123", "123")])
+def test_environment_handoff_keeps_credentials_out_of_arguments(tmp_path, handoff, ref, number):
+    """Derive the PR from its CI ref, ignoring supplied PR numbers and unrelated credentials."""
+    startup = tmp_path / "startup"
+    sentinel = tmp_path / "unexpected-startup"
+    startup.write_text(f"touch {shlex.quote(str(sentinel))}\n")
+    probe = tmp_path / "probe.sh"
+    probe.write_text(
+        f"exec {shlex.quote(sys.executable)} -I - \"$@\" <<'PY'\n"
+        "import json, os, sys\n"
+        "print(json.dumps({'arguments': sys.argv[1:], 'environment': dict(os.environ)}))\n"
+        "PY\n"
+    )
+    credentials = {"CSCS_INFERENCE_KEY": "fixture-inference-key",
+                   "GH_TOKEN": "fixture-github-token"}
+    unwanted = {"GITHUB_TOKEN": "fixture-unrelated-token", "CI_JOB_TOKEN": "fixture-ci-token",
+                "BASH_ENV": str(startup), "PYTHONPATH": str(tmp_path)}
+    result = subprocess.run(
+        [sys.executable, "-I", "-", str(probe)], input=handoff,
+        env={**os.environ, **credentials, **unwanted, "CI_COMMIT_REF_NAME": ref, "PR_NUMBER": "999"},
+        capture_output=True, text=True, check=True,
+    )
+    observation = json.loads(result.stdout)
+    assert observation["arguments"] == ["--clean-environment"]
+    assert not sentinel.exists()
+    assert not unwanted.keys() & observation["environment"].keys()
+    assert observation["environment"]["CI_COMMIT_REF_NAME"] == ref
+    assert observation["environment"]["PR_NUMBER"] == number
+    for name, value in credentials.items():
+        assert observation["environment"][name] == value
+
+
+@pytest.mark.parametrize("ref", [None, "main", "__CSCSCI__pr0", "__CSCSCI__pr5\n", "__CSCSCI__pr５"])
+def test_environment_handoff_rejects_non_pr_refs(tmp_path, handoff, ref):
+    """Reject missing or malformed PR context before starting the runtime, without a number fallback."""
+    probe = tmp_path / "unexpected.sh"
+    sentinel = tmp_path / "started"
+    probe.write_text(f"touch {shlex.quote(str(sentinel))}\n")
+    environment = {key: value for key, value in os.environ.items() if key != "CI_COMMIT_REF_NAME"}
+    environment.update(CSCS_INFERENCE_KEY="fixture-inference-key",
+                       GH_TOKEN="fixture-github-token", PR_NUMBER="5")
+    if ref is not None:
+        environment["CI_COMMIT_REF_NAME"] = ref
+    result = subprocess.run(
+        [sys.executable, "-I", "-", str(probe)], input=handoff, env=environment,
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 1
+    assert "development review requires" in result.stderr
+    assert not sentinel.exists()

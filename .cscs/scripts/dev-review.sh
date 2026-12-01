@@ -1,17 +1,41 @@
 #!/bin/bash
-# Run only the deterministic integration fixtures, with native rootless Podman.
+# Bootstrap native rootless Podman and run an artifact-only development review.
 set +x
 if [[ ${1:-} != --clean-environment ]]; then
-    # Do not inherit CI credentials, library paths, shell startup files, or user tools.
-    exec /usr/bin/env -i \
-        PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin \
-        USER="$(/usr/bin/id -un)" LOGNAME="$(/usr/bin/id -un)" LANG=C.UTF-8 \
-        /bin/bash --noprofile --norc "$0" --clean-environment
+    # Pass selected secrets through execve's environment, never through command arguments.
+    # Native Python is used only for this handoff; runtime code uses managed Python below.
+    exec /usr/bin/python3 -I - "$0" "$@" <<'PY'
+import os
+import pwd
+import re
+import sys
+
+if len(sys.argv) != 2:
+    raise SystemExit("usage: bash .cscs/scripts/dev-review.sh")
+user = pwd.getpwuid(os.getuid()).pw_name
+environment = {
+    "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
+    "USER": user, "LOGNAME": user, "LANG": "C.UTF-8",
+}
+for name in ("CSCS_INFERENCE_KEY", "GH_TOKEN", "CI_COMMIT_REF_NAME"):
+    value = os.environ.get(name)
+    if not value:
+        raise SystemExit("development review requires " + name)
+    environment[name] = value
+# CSCS-CI mirrors PR heads as __CSCSCI__pr<number>; branches and tags are not reviews.
+request = re.fullmatch(r"__CSCSCI__pr([1-9][0-9]*)", environment["CI_COMMIT_REF_NAME"])
+if request is None:
+    raise SystemExit("development review requires a CSCS-CI PR ref (__CSCSCI__pr<number>)")
+environment["PR_NUMBER"] = request.group(1)
+os.execve("/bin/bash", [
+    "/bin/bash", "--noprofile", "--norc", sys.argv[1], "--clean-environment",
+], environment)
+PY
 fi
 set -euo pipefail
 umask 077
 
-artifact_dir="$(pwd -P)/smoke-review-runtime"
+artifact_dir="$(pwd -P)/dev-review"
 mkdir -p "$artifact_dir"
 
 fail() {
@@ -52,7 +76,7 @@ cleanup() {
                     status=1
                 fi
                 exit "$status"
-            ' smoke-cleanup "$private_root" || cleanup_status=1
+            ' runtime-cleanup "$private_root" || cleanup_status=1
             # Reset is the last Podman command: it shuts down the engine before
             # deleting image storage, rather than deleting files beneath a live CLI.
             podman --root "$private_root/graphroot" --runroot "$private_root/runroot" \
@@ -69,38 +93,38 @@ cleanup() {
         printf 'ERROR: private Podman cleanup failed; original exit status: %s\n' "$original" >&2
         (( original != 0 )) || original=1
     fi
-    printf 'Smoke exit status: %s; cleanup status: %s\n' "$original" "$cleanup_status"
+    printf 'Runtime exit status: %s; cleanup status: %s\n' "$original" "$cleanup_status"
     exit "$original"
 }
 
-run_smoke() {
-    # Bootstrap pinned tools into node-local private roots and run both fixtures.
+run_runtime() {
+    # Install pinned tools and private storage before invoking the development driver.
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
     private_root=
     podman_started=0
-    [[ $(uname -m) == x86_64 ]] || fail 'This smoke requires native x86_64 nodes for the pinned reviewer image.'
+    [[ $(uname -m) == x86_64 ]] || fail 'This runtime requires native x86_64 nodes for the pinned reviewer image.'
     (( EUID != 0 )) || fail 'Run as an ordinary Slurm user; rootful Podman is not supported.'
-    [[ -f tests/host/test_proxy_integration.py && -f .github/workflows/review-worker.yml ]] \
-        || fail 'Invoke bash .cscs/scripts/smoke-review-runtime.sh from the repository root.'
+    [[ -f tools/podman.py && -f .github/workflows/review-worker.yml ]] \
+        || fail 'Invoke bash .cscs/scripts/dev-review.sh from the repository root.'
     local tool
-    for tool in podman openssl git curl sha256sum tar findmnt umount slirp4netns newuidmap newgidmap; do
+    for tool in podman git curl sha256sum tar findmnt umount slirp4netns newuidmap newgidmap; do
         command -v "$tool" >/dev/null || fail "Missing native $tool on PATH. Ask the cluster administrator to provide it; no privileged or copied ARM fallback is supported."
     done
     case $(findmnt --noheadings --output FSTYPE --target /tmp) in
         tmpfs|xfs|ext4|btrfs) ;;
         *) fail '/tmp must be node-local tmpfs, XFS, ext4, or Btrfs for private VFS storage.' ;;
     esac
-    private_root=$(mktemp -d /tmp/review-runtime-smoke.XXXXXXXX)
+    private_root=$(mktemp -d /tmp/review-runtime.XXXXXXXX)
     export HOME="$private_root/home"
     export XDG_CONFIG_HOME="$private_root/config" XDG_DATA_HOME="$private_root/data"
     export XDG_CACHE_HOME="$private_root/cache" XDG_RUNTIME_DIR="$private_root/runtime"
     export TMPDIR="$private_root/tmp"
     export UV_CACHE_DIR="$private_root/uv-cache" UV_PYTHON_INSTALL_DIR="$private_root/python"
     export UV_PYTHON_PREFERENCE=only-managed UV_NO_PROGRESS=1 UV_NO_CONFIG=1
-    export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+    export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
     export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
     mkdir -p "$HOME" "$XDG_CONFIG_HOME/containers" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" \
         "$XDG_RUNTIME_DIR" "$TMPDIR" "$private_root/bin" "$private_root/runroot" \
@@ -142,7 +166,6 @@ EOF
     printf 'Host architecture: %s; uid: %s; storage: private node-local VFS\n' "$(uname -m)" "$(id -u)"
     podman --version
     crun --version
-    openssl version
     git --version
 
     # Release checksum: https://github.com/astral-sh/uv/releases/download/0.9.11/uv-x86_64-unknown-linux-gnu.tar.gz.sha256
@@ -157,7 +180,7 @@ EOF
     uv python install 3.12.12
     uv venv --python 3.12.12 "$private_root/venv"
     uv pip install --python "$private_root/venv/bin/python" \
-        --requirement tools/requirements.txt 'pytest==9.0.1'
+        --requirement tools/requirements.txt
     export PATH="$private_root/venv/bin:$PATH"
     python --version
 
@@ -190,22 +213,20 @@ assert metadata["storage_driver"] == "vfs", "Podman must use private VFS storage
 assert metadata["graphroot"] == sys.argv[3] + "/graphroot", "unexpected graphroot"
 assert metadata["runroot"] == sys.argv[3] + "/runroot", "unexpected runroot"
 PY
-    cat > "$private_root/bin/review-smoke-engine" <<EOF
+    cat > "$private_root/bin/review-engine" <<EOF
 #!/bin/bash
-exec "$private_root/venv/bin/python" -m tests.host.podman "\$@"
+exec "$private_root/venv/bin/python" -m tools.podman "\$@"
 EOF
-    chmod 0700 "$private_root/bin/review-smoke-engine"
-    export REVIEW_CONTAINER_TEST_ENGINE="$private_root/bin/review-smoke-engine"
-    export REVIEW_CONTAINER_TEST_LOG="$artifact_dir/podman.log"
-    # The fixture reads both production image pins and injects fake canaries only.
-    python -m pytest -v -ra --tb=short -p no:cacheprovider \
-        --basetemp "$private_root/pytest" --junitxml "$artifact_dir/tests.xml" \
-        tests/host/test_proxy_integration.py
+    chmod 0700 "$private_root/bin/review-engine"
+    # Real engine streams can contain model output; delete them with private storage.
+    export OPENCODE_REVIEW_ENGINE_LOG="$private_root/podman.log"
+    python -m tools.dev_review --pr "$PR_NUMBER" --engine "$private_root/bin/review-engine" \
+        --work "$private_root/review" --output "$artifact_dir"
 }
 
-# Keep setup/cleanup output as well as pytest output, preserving either failure.
+# Retain controlled setup/task/cleanup output and preserve either pipeline failure.
 set +e
-( set -e; run_smoke ) 2>&1 | tee "$artifact_dir/smoke.log"
+( set -e; run_runtime ) 2>&1 | tee "$artifact_dir/review.log"
 statuses=("${PIPESTATUS[@]}")
 status=${statuses[0]}
 (( status != 0 )) || status=${statuses[1]}
@@ -213,7 +234,7 @@ if (( status == 0 )); then
     printf '<testsuite name="runtime-bootstrap" tests="1" failures="0"><testcase name="bootstrap-and-cleanup"/></testsuite>\n' \
         > "$artifact_dir/bootstrap.xml"
 else
-    printf '<testsuite name="runtime-bootstrap" tests="1" failures="1"><testcase name="bootstrap-and-cleanup"><failure message="Smoke exited with status %s; see smoke.log and podman.log"/></testcase></testsuite>\n' \
+    printf '<testsuite name="runtime-bootstrap" tests="1" failures="1"><testcase name="bootstrap-and-cleanup"><failure message="Runtime exited with status %s; see review.log"/></testcase></testsuite>\n' \
         "$status" > "$artifact_dir/bootstrap.xml"
 fi
 exit "$status"

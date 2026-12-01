@@ -74,6 +74,64 @@ def test_prepare_conversation_request():
         "reviews": [], "conversation_comments": [], "review_threads": []}
 
 
+def test_explicit_development_metadata_fetches_complete_history():
+    """Accept an authorized CSCS-CI trigger without fabricating a GitHub actor or comment."""
+    def api(path, payload=None):
+        """Serve the authoritative PR and the same complete history used by production."""
+        if path == f"/repos/{REPO}/pulls/17":
+            return pr()
+        return empty_history_api(path, payload)
+
+    metadata = context.pull_request_metadata(REPO, 17, {"event_name": "cscs_ci"}, api)
+    context.validate_metadata(metadata)
+    assert metadata["trigger"] == {"event_name": "cscs_ci"}
+    assert metadata["review_history"] == {
+        "reviews": [], "conversation_comments": [], "review_threads": []}
+
+
+@pytest.mark.parametrize("repo,number", [
+    ("invalid", 17), (REPO, True), (REPO, 0), (REPO, -1), (REPO, "17"),
+])
+def test_metadata_helper_rejects_invalid_target_before_api(repo, number):
+    """Require a valid repository and positive integer PR ID before any metadata request."""
+    def forbidden_api(*args, **kwargs):
+        """Fail if malformed targets reach the privileged API."""
+        pytest.fail("invalid metadata target reached API")
+
+    with pytest.raises(ValueError):
+        context.pull_request_metadata(repo, number, {"event_name": "cscs_ci"}, forbidden_api)
+
+
+@pytest.mark.parametrize("event_name,permission", [("cscs_ci", "write"), ("issue_comment", "read")])
+def test_production_preparation_never_bypasses_comment_authorization(monkeypatch, event_name, permission):
+    """Keep development triggers and unauthorized real comments outside production metadata preparation."""
+    def forbidden_metadata(*args, **kwargs):
+        """Fail if production reaches shared metadata construction without comment authorization."""
+        pytest.fail("production authorization was bypassed")
+
+    def api(path):
+        """Return only the permission response allowed before metadata construction."""
+        assert path == f"/repos/{REPO}/collaborators/maintainer/permission"
+        return {"permission": permission}
+
+    monkeypatch.setattr(context, "pull_request_metadata", forbidden_metadata)
+    with pytest.raises(ValueError):
+        context.prepare(event_name, event(), REPO, api)
+
+
+@pytest.mark.parametrize("trigger", [
+    {"event_name": "cscs_ci", "actor": "fabricated"},
+    {"event_name": "cscs_ci", "comment": "/cscs-review"},
+    {"event_name": "issue_comment"}, {"event_name": "push"},
+])
+def test_metadata_trigger_validation_stays_explicit(trigger):
+    """Reject fabricated development identity and incomplete or unsupported production triggers."""
+    metadata = prepare()
+    metadata["trigger"] = trigger
+    with pytest.raises(ValueError, match="trigger"):
+        context.validate_metadata(metadata)
+
+
 def test_authorized_conversation_comments_can_review_forks():
     """Allow repository writers to review fork heads without treating them as trusted source."""
     response = pr()

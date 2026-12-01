@@ -1,10 +1,9 @@
-"""Run Docker-style integration fixtures through native rootless Podman.
+"""Run the reviewer's Docker-style engine commands through native rootless Podman.
 
-Invoke with ``python -m tests.host.podman ARGS...`` from the repository root.
-The caller supplies private storage/runtime configuration and the fixture supplies
-REVIEW_CONTAINER_TEST_IMAGE for pod infra. Fixture hosts resolve to pod loopback;
-proxy URLs and TLS identities remain unchanged. REVIEW_CONTAINER_TEST_LOG optionally
-retains engine commands and stderr when production subprocesses discard diagnostics.
+Invoke with ``python -m tools.podman ARGS...`` from the repository root.
+The caller provides private Podman configuration and OPENCODE_REVIEW_IMAGE for pod
+infra. OPENCODE_REVIEW_ENGINE_LOG optionally retains commands and stderr; real
+reviews must keep this file private because model output can contain credentials.
 """
 
 import json
@@ -16,7 +15,7 @@ import subprocess
 import sys
 
 
-# Separate-value flags used by the fixtures; stop translating at the image.
+# Separate-value flags used by the reviewer; stop translating at the image.
 _RUN_VALUES = {
     "--name", "--label", "--volume", "--entrypoint", "--env", "--workdir",
     "--tmpfs", "--cap-drop", "--security-opt", "--pull", "--hostname",
@@ -25,14 +24,14 @@ _RUN_VALUES = {
 
 
 def _record(path, command):
-    """Append the exact fake-fixture engine command without mixing it into stdout."""
+    """Append the engine command without mixing it into stdout."""
     if path is not None:
         with path.open("a", encoding="utf-8") as log:
             log.write(f"$ {shlex.join(command)}\n")
 
 
 def _run_arguments(arguments):
-    """Join the fixture pod and normalize its mapped user, leaving image args intact."""
+    """Join the per-review pod and normalize its mapped user, preserving image args."""
     translated = ["run"]
     index = 1
     while index < len(arguments):
@@ -90,18 +89,18 @@ def _removal_commands(engine, arguments, log):
 
 
 def _commands(engine, arguments, log):
-    """Translate only the Docker operations required by the deterministic fixtures."""
+    """Translate the review runtime's isolated network into a rootless Podman pod."""
     if arguments[:2] == ["network", "create"]:
-        image = os.environ.get("REVIEW_CONTAINER_TEST_IMAGE")
+        image = os.environ.get("OPENCODE_REVIEW_IMAGE")
         if not image:
-            raise ValueError("REVIEW_CONTAINER_TEST_IMAGE is required for pod creation")
+            raise ValueError("OPENCODE_REVIEW_IMAGE is required for pod creation")
         if len(arguments) < 3 or arguments[-1].startswith("-"):
             raise ValueError("network create requires a final network name")
         return [[
             "pod", "create", "--name", arguments[-1], "--network=slirp4netns",
             "--userns=keep-id:uid=1000,gid=1000", "--share=net", "--share-parent=false",
             f"--infra-image={image}", "--infra-command=/bin/sleep infinity",
-            "--add-host=provider:127.0.0.1", "--add-host=credential-proxy:127.0.0.1",
+            "--add-host=credential-proxy:127.0.0.1",
             *arguments[2:-1],
         ]]
     if arguments[:2] == ["network", "ls"]:
@@ -122,7 +121,7 @@ def main():
         engine = shutil.which("podman")
         if engine is None:
             raise ValueError("native podman executable not found on PATH")
-        if location := os.environ.get("REVIEW_CONTAINER_TEST_LOG"):
+        if location := os.environ.get("OPENCODE_REVIEW_ENGINE_LOG"):
             log = Path(location)
             # Keep Podman's PID unchanged so caller timeouts stop the engine itself.
             with log.open("ab") as output:
