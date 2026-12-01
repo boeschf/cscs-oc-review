@@ -20,6 +20,13 @@ fail() {
     exit 1
 }
 
+download_checked() {
+    # Verify each pinned HTTPS artifact before executing or extracting its contents.
+    curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+        --connect-timeout 20 --max-time 180 "$1" --output "$3"
+    printf '%s  %s\n' "$2" "$3" | sha256sum --check
+}
+
 cleanup() {
     # Remove only this invocation's storage, including subordinate-ID-owned files.
     local original=$? cleanup_status=0
@@ -69,7 +76,7 @@ run_smoke() {
     [[ -f tests/host/test_proxy_integration.py && -f .github/workflows/review-worker.yml ]] \
         || fail 'Invoke bash .cscs/scripts/smoke-review-runtime.sh from the repository root.'
     local tool
-    for tool in podman crun openssl git curl sha256sum tar findmnt umount slirp4netns newuidmap newgidmap; do
+    for tool in podman openssl git curl sha256sum tar findmnt umount slirp4netns newuidmap newgidmap; do
         command -v "$tool" >/dev/null || fail "Missing native $tool on PATH. Ask the cluster administrator to provide it; no privileged or copied ARM fallback is supported."
     done
     case $(findmnt --noheadings --output FSTYPE --target /tmp) in
@@ -88,6 +95,13 @@ run_smoke() {
     mkdir -p "$HOME" "$XDG_CONFIG_HOME/containers" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" \
         "$XDG_RUNTIME_DIR" "$TMPDIR" "$private_root/bin" "$private_root/runroot" \
         "$private_root/graphroot" "$private_root/hooks"
+    export PATH="$private_root/bin:$PATH"
+    # Install the pinned AMD64 no-systemd build without changing the host.
+    download_checked \
+        https://github.com/containers/crun/releases/download/1.29.1/crun-1.29.1-linux-amd64-disable-systemd \
+        867487e89459b27fdd4d344a0e063da463374a757302db087cb932a4a521672c \
+        "$private_root/bin/crun"
+    chmod 0700 "$private_root/bin/crun"
     export CONTAINERS_CONF="$XDG_CONFIG_HOME/containers/containers.conf"
     export CONTAINERS_STORAGE_CONF="$XDG_CONFIG_HOME/containers/storage.conf"
     export CONTAINERS_REGISTRIES_CONF="$XDG_CONFIG_HOME/containers/registries.conf"
@@ -122,15 +136,12 @@ EOF
     git --version
 
     # Release checksum: https://github.com/astral-sh/uv/releases/download/0.9.11/uv-x86_64-unknown-linux-gnu.tar.gz.sha256
-    curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-        --connect-timeout 20 --max-time 180 \
+    download_checked \
         https://github.com/astral-sh/uv/releases/download/0.9.11/uv-x86_64-unknown-linux-gnu.tar.gz \
-        --output "$TMPDIR/uv.tar.gz"
-    printf '%s  %s\n' 817c0722b437b4b45b9a7e0231616a09db76bab1b8d178ba7a9680c690db19f0 \
-        "$TMPDIR/uv.tar.gz" | sha256sum --check
+        817c0722b437b4b45b9a7e0231616a09db76bab1b8d178ba7a9680c690db19f0 \
+        "$TMPDIR/uv.tar.gz"
     tar -xzf "$TMPDIR/uv.tar.gz" --directory "$private_root/bin" --strip-components=1 \
         uv-x86_64-unknown-linux-gnu/uv
-    export PATH="$private_root/bin:$PATH"
     uv --version
     # This uv release embeds and verifies the 20251120 CPython 3.12.12 build checksum.
     uv python install 3.12.12
