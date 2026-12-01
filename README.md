@@ -100,8 +100,9 @@ Branches and tags are resolved for each review, so they can advance between runs
 
 Snapshots use depth 1, contain no `.git` directory, and are mounted read-only.
 Submodules and Git LFS objects are not fetched.
-An omitted `mount-path` uses `/references/<hostname>/<repository-path>` without a trailing `.git`.
-Custom paths must be strictly below `/references`, use letters, digits, `.`, `_`, or `-` in each component, and must not contain traversal or overlap another destination.
+An omitted `mount-path` uses `/references/<hostname>/<repository-path>`, with the repository path URL-decoded and its trailing `.git` removed.
+Derived and custom paths must be strictly below `/references`, use ASCII letters, digits, `.`, `_`, or `-` in each component, and must not contain traversal or overlap another destination.
+Set `mount-path` explicitly if the URL cannot produce a valid default destination.
 Absolute, escaping, broken, or cyclic snapshot symlinks fail preparation.
 Any fetch, validation, or preparation-deadline failure stops the review before inference.
 The context's **Supplied reference material** section records each URL, requested ref, resolved commit, and container path.
@@ -193,14 +194,14 @@ Finalization requires an established session and at least one successful source-
 Inspection stopped by a deadline, iteration limit, or token truncation can finalize gathered evidence with an incomplete-coverage banner.
 Other inspection errors and all finalization failures produce no publishable fallback.
 
-The runner logs progress counts, tool summaries, and the current phase, not model text or tool arguments.
+The runner logs progress counts, tool summaries, the current phase, and phase durations/stopping causes, not model text or tool arguments.
 Failed reviews report a fixed failure reason in the Actions log, an error annotation, and the job summary; provider error text remains in the diagnostic artifact.
 Workflow runs retain these artifacts:
 
 | Artifact | Contents |
 | --- | --- |
 | `opencode-review` | Extracted final `review.md` |
-| `opencode-review-diagnostics` | Counts, phase, exit/cleanup status, step outcomes, and bounded recent error excerpts |
+| `opencode-review-diagnostics` | Counts, [phase durations and stopping causes](docs/development.md#phase-diagnostics), exit/cleanup status, step outcomes, and bounded recent error excerpts |
 
 Inspect `opencode-review-diagnostics` from the failed workflow run for details.
 Diagnostics replace known secrets and values in common credential assignments with `[REDACTED]`.

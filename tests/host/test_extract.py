@@ -119,6 +119,10 @@ def test_updated_text_part_is_not_duplicated():
     [*inspection(), phase("final", "start", "different-session"), text("Wrong session")],
     review([text("A final review"), event("step_finish", reason="stop")]) + [text("Unexpected extra output")],
     [json.dumps({"type": "review_phase", "phase": [], "state": "start"})],
+    [*inspection()[:-1], phase("inspection", "failed", elapsed_seconds=1, steps=1, stop_reason="error"),
+     phase("final", "start"), text("Complete-looking review"), phase("final", "end")],
+    [*inspection(), phase("final", "start"), text("Complete-looking but interrupted review"),
+     phase("final", "failed", elapsed_seconds=1, steps=1, stop_reason="time_limit")],
     # An unmarked old-style stream must never bypass explicit finalization.
     [event("step_start"), text("Inspection masquerading as a final review")],
 ])

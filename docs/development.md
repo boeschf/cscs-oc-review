@@ -50,6 +50,23 @@ GitHub job timeouts remain outer safety ceilings in workflow YAML.
 The ordinary CI suite checks that the review ceiling exceeds preparation, execution, stopping, and container-cleanup reserves.
 Keep additional headroom for checkouts, dependency setup, and image pulls.
 
+## Phase diagnostics
+
+The image's [phase runner](../image/run-review.mjs) emits terminal markers for inspection and finalization.
+Host diagnostics store these records under `phases.inspection` and `phases.final` and print fixed-label summaries in the job log.
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `end` or `failed`; inspection stopped at a limit can end and continue to finalization with an incomplete-coverage marker. |
+| `elapsed_seconds` | Monotonic phase duration, independent of the host's overall execution time. |
+| `steps` | Number of model iterations started in that phase, not tool calls. |
+| `stop_reason` | `normal_exit`, `time_limit`, `iteration_limit`, `output_limit`, `error`, or `interrupted`. |
+
+`normal_exit` means the CLI exited normally, not that inspection covered every changed area or proved correctness.
+Missing or invalid numeric measurements become `null`, invalid stopping causes become `unknown`, and absent terminal markers leave no phase record; the host does not estimate these values from progress reports.
+Host-wide deadlines, interruption, and container cleanup failures remain separate from phase stop reasons.
+Runtime telemetry changes require an [image rebuild and digest update](releases.md#image-publication); changing host code does not modify the pinned image.
+
 ## Input preparation
 
 `python -m host.context inputs` prepares instructions, reference snapshots, context, and runtime configuration after the validated PR checkout.

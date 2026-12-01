@@ -138,6 +138,7 @@ def test_progress_reports_silence_without_exposing_event_text(tmp_path, runner, 
 
 def test_progress_waits_for_complete_events_and_counts_them_once(tmp_path, runner, capsys):
     """Defer incomplete event lines and count each completed event only once."""
+    diagnostic = {}
     with (tmp_path / "events.jsonl").open("w+b") as output:
         class Reports:
             count = 0
@@ -152,12 +153,15 @@ def test_progress_waits_for_complete_events_and_counts_them_once(tmp_path, runne
                     os.write(output.fileno(), b'"}}\n')
                 return self.count > 2
 
-        runner._report_progress(output, Reports(), runner.time.monotonic(), 0.25)
+        runner._report_progress(output, Reports(), runner.time.monotonic(), 0.25, diagnostic)
     lines = capsys.readouterr().out.splitlines()
     assert "events=none" in lines[0]
-    assert "step_finish:1" in lines[1] and "last_finish=length" in lines[1]
+    assert "step_finish:1" in lines[1]
     assert "step_finish:1" in lines[2] and "step_finish:2" not in lines[2]
     assert "invalid" not in "\n".join(lines)
+    assert diagnostic["events"] == {"step_finish": 1}
+    assert diagnostic["phases"] == {}
+    assert "last_finish" not in diagnostic
 
 
 def test_progress_summarizes_final_errors_without_exposing_unknown_fields(tmp_path, runner, capsys):
@@ -171,9 +175,140 @@ def test_progress_summarizes_final_errors_without_exposing_unknown_fields(tmp_pa
     )
     progress = capsys.readouterr().out
     assert "error:1" in progress and "unknown:1" in progress
-    assert "step_finish:1" in progress and "last_finish=other" in progress
+    assert "step_finish:1" in progress
     assert "phase=other" in progress
     assert "private" not in progress
+    assert "last_finish" not in progress
+
+
+@pytest.mark.parametrize("inspection_stop", ["normal_exit", "time_limit", "iteration_limit", "output_limit"])
+@pytest.mark.parametrize("final_stop", ["normal_exit", "output_limit"])
+def test_progress_retains_independent_phase_durations_and_causes(
+        tmp_path, runner, capsys, inspection_stop, final_stop):
+    """Collect both terminal records without treating CLI finish reasons as phase completion."""
+    events = [
+        {"type": "review_phase", "phase": "inspection", "state": "start"},
+        {"type": "step_start"},
+        {"type": "step_finish", "part": {"reason": "length"}},
+        {"type": "review_phase", "phase": "inspection", "state": "end",
+         "elapsed_seconds": 12.345, "steps": 1, "stop_reason": inspection_stop},
+        {"type": "review_phase", "phase": "final", "state": "start"},
+        {"type": "step_start"},
+        {"type": "step_finish", "part": {"reason": "stop"}},
+        {"type": "review_phase", "phase": "final", "state": "end",
+         "elapsed_seconds": 0.125, "steps": 1, "stop_reason": final_stop},
+    ]
+    diagnostic = completed_progress_scan(
+        runner, tmp_path / "events.jsonl",
+        b"".join(json.dumps(event).encode() + b"\n" for event in events),
+    )
+    assert diagnostic["phase"] == "final"
+    assert diagnostic["phases"] == {
+        "inspection": {"state": "end", "elapsed_seconds": 12.345, "steps": 1,
+                       "stop_reason": inspection_stop},
+        "final": {"state": "end", "elapsed_seconds": 0.125, "steps": 1, "stop_reason": final_stop},
+    }
+    assert diagnostic["events"] == {"review_phase": 4, "step_start": 2, "step_finish": 2}
+    assert "last_finish" not in diagnostic
+    progress = capsys.readouterr().out
+    for phase, elapsed, cause in (("inspection", 12.345, inspection_stop), ("final", 0.125, final_stop)):
+        summary, = [line for line in progress.splitlines() if f"phase={phase}; state=end" in line]
+        assert f"elapsed_seconds={elapsed}" in summary
+        assert "steps=1" in summary
+        assert f"stop_reason={cause}" in summary
+    assert "last_finish" not in progress
+
+
+def test_final_start_never_inherits_inspection_stopping_cause(tmp_path, runner, capsys):
+    """Keep a missing final terminal record unknown instead of reusing inspection's time limit."""
+    diagnostic = completed_progress_scan(
+        runner, tmp_path / "events.jsonl",
+        b'{"type":"review_phase","phase":"inspection","state":"end",'
+        b'"elapsed_seconds":30,"steps":4,"stop_reason":"time_limit"}\n'
+        b'{"type":"step_finish","part":{"reason":"length"}}\n'
+        b'{"type":"review_phase","phase":"final","state":"start"}\n',
+    )
+    assert diagnostic["phase"] == "final"
+    assert set(diagnostic["phases"]) == {"inspection"}
+    diagnostic["failure"] = "reviewer_exit"
+    reason = runner._failure_reason(diagnostic)
+    assert reason == runner._failure_reason({"failure": "reviewer_exit"})
+    assert "last_finish" not in diagnostic
+    progress = capsys.readouterr().out
+    assert "last_finish" not in progress
+    assert not any("phase=final" in line and "time_limit" in line for line in progress.splitlines())
+
+
+@pytest.mark.parametrize(("elapsed", "steps", "safe_elapsed", "safe_steps"), [
+    (0, 0, 0, 0),
+    (1.125, 3, 1.125, 3),
+    (10 ** 400, 10 ** 400, 10 ** 400, 10 ** 400),
+    (True, True, None, None),
+    (-1, -1, None, None),
+    (float("nan"), 1.5, None, None),
+    (float("inf"), "private steps marker", None, None),
+    (-float("inf"), [], None, None),
+    ("private elapsed marker", {}, None, None),
+    ([], None, None, None),
+    ({}, False, None, None),
+    (None, 2, None, 2),
+])
+def test_progress_sanitizes_numeric_phase_telemetry(
+        tmp_path, runner, capsys, elapsed, steps, safe_elapsed, safe_steps):
+    """Reject malformed numbers without copying arbitrary payloads or nonfinite JSON into diagnostics."""
+    event = {"type": "review_phase", "phase": "inspection", "state": "failed",
+             "elapsed_seconds": elapsed, "steps": steps, "stop_reason": "error"}
+    diagnostic = completed_progress_scan(
+        runner, tmp_path / "events.jsonl", json.dumps(event).encode() + b"\n",
+    )
+    assert diagnostic["phases"]["inspection"] == {
+        "state": "failed", "elapsed_seconds": safe_elapsed, "steps": safe_steps, "stop_reason": "error",
+    }
+    # Strict serialization also rejects NaN or infinity retained accidentally.
+    raw = json.dumps(diagnostic, allow_nan=False)
+    progress = capsys.readouterr().out
+    assert "private" not in raw + progress
+    assert "NaN" not in raw + progress
+    assert "Infinity" not in raw + progress
+    assert f"elapsed_seconds={safe_elapsed if safe_elapsed is not None else 'unknown'}" in progress
+    assert f"steps={safe_steps if safe_steps is not None else 'unknown'}" in progress
+
+
+@pytest.mark.parametrize("field", ["phase", "state", "stop_reason"])
+@pytest.mark.parametrize("value", ["private ::error:: forged label", [], {}, True, None])
+def test_progress_sanitizes_phase_labels(tmp_path, runner, capsys, field, value):
+    """Allow only fixed phase, terminal state, and cause labels, including unhashable hostile values."""
+    event = {"type": "review_phase", "phase": "inspection", "state": "failed",
+             "elapsed_seconds": 1, "steps": 0, "stop_reason": "error", field: value}
+    diagnostic = completed_progress_scan(
+        runner, tmp_path / "events.jsonl", json.dumps(event).encode() + b"\n",
+    )
+    assert diagnostic["events"] == {"review_phase": 1}
+    if field == "stop_reason":
+        assert diagnostic["phases"]["inspection"]["stop_reason"] == "unknown"
+    else:
+        assert diagnostic["phases"] == {}
+    assert diagnostic["phase"] == ("other" if field == "phase" else "inspection")
+    assert "private" not in json.dumps(diagnostic) + capsys.readouterr().out
+
+
+def test_progress_keeps_missing_phase_fields_unknown_and_survives_oversized_numbers(
+        tmp_path, runner, capsys):
+    """Leave absent telemetry unknown and continue collecting after an integer exceeds parser limits."""
+    diagnostic = completed_progress_scan(
+        runner, tmp_path / "events.jsonl",
+        b'{"type":"review_phase","phase":"inspection","state":"end","steps":' + b"9" * 5000 + b"}\n"
+        b'{"type":"review_phase","phase":"final","state":"end"}\n',
+    )
+    assert diagnostic["events"] == {"invalid": 1, "review_phase": 1}
+    assert diagnostic["phases"] == {
+        "final": {"state": "end", "elapsed_seconds": None, "steps": None, "stop_reason": "unknown"},
+    }
+    progress = capsys.readouterr().out
+    assert "elapsed_seconds=unknown" in progress
+    assert "steps=unknown" in progress
+    assert "stop_reason=unknown" in progress
+    assert "999999" not in progress
 
 
 @pytest.mark.parametrize(("error", "status", "timeout"), [
@@ -289,7 +424,18 @@ def test_runner_retains_private_events_and_sanitized_diagnostics(
     """Preserve private artifacts while independently asserting isolation, readonly mounts, and cleanup."""
     review_inputs["context"].write_text("private context marker\n")
     review_inputs["reference_material"] = reference_material
-    engine, state = engine_factory(exit_code=exit_code)
+    phases = {
+        "inspection": {"state": "end", "elapsed_seconds": 4.125, "steps": 2, "stop_reason": "output_limit"},
+        "final": {"state": "failed" if exit_code else "end", "elapsed_seconds": 1.25, "steps": 1,
+                  "stop_reason": "error" if exit_code else "normal_exit"},
+    }
+    phase_events = []
+    for phase, terminal in phases.items():
+        phase_events.extend([
+            {"type": "review_phase", "phase": phase, "state": "start"},
+            {"type": "review_phase", "phase": phase, **terminal},
+        ])
+    engine, state = engine_factory(exit_code=exit_code, events=phase_events)
     monkeypatch.setenv("CSCS_INFERENCE_KEY", "private credential marker")
     events = review_inputs["events"]
     if exit_code:
@@ -303,7 +449,10 @@ def test_runner_retains_private_events_and_sanitized_diagnostics(
     assert diagnostic["status"] == ("failed" if exit_code else "success")
     assert diagnostic["failure"] == ("reviewer_exit" if exit_code else "none")
     assert diagnostic["exit_code"] == exit_code
-    assert diagnostic["events"] == {"reasoning": 1, "unknown": 1}
+    assert diagnostic["events"] == {"reasoning": 1, "unknown": 1, "review_phase": 4}
+    assert diagnostic["phases"] == phases
+    assert diagnostic["phase"] == "final"
+    assert "last_finish" not in diagnostic
     assert diagnostic["summary_complete"] is True
     assert diagnostic["elapsed_seconds"] >= 0
     assert diagnostic["cleanup"] == "completed"
@@ -334,6 +483,11 @@ def test_runner_retains_private_events_and_sanitized_diagnostics(
     assert stderr_path.stat().st_mode & 0o777 == 0o600
     captured = capfd.readouterr()
     assert "private" not in raw + captured.out + captured.err
+    for phase, terminal in phases.items():
+        summary, = [line for line in captured.out.splitlines()
+                    if f"phase={phase}; state={terminal['state']}" in line]
+        assert f"elapsed_seconds={terminal['elapsed_seconds']}" in summary
+        assert f"stop_reason={terminal['stop_reason']}" in summary
 
 
 def test_provider_timeout_reports_a_safe_reason_without_logging_provider_text(
@@ -357,6 +511,80 @@ def test_provider_timeout_reports_a_safe_reason_without_logging_provider_text(
     assert "HTTP 200" in diagnostic["failure_reason"]
     captured = capfd.readouterr()
     assert marker not in captured.out + captured.err + str(failure.value) + diagnostic["failure_reason"]
+
+
+@pytest.mark.parametrize("phase", ["inspection", "final"])
+@pytest.mark.parametrize(("stop_reason", "reason_fragment"), [
+    ("time_limit", "time limit"),
+    ("interrupted", "interrupted"),
+    ("error", "failed"),
+])
+@pytest.mark.parametrize("generic_error", [False, True])
+def test_failed_phase_reports_fixed_cause_without_losing_cleanup(
+        tmp_path, review_inputs, runner, monkeypatch, capfd, engine_factory,
+        phase, stop_reason, reason_fragment, generic_error):
+    """Persist failed terminal telemetry and explain phase failures without provider text in logs."""
+    events = [{"type": "review_phase", "phase": phase, "state": "start"}]
+    if generic_error:
+        events.append({"type": "error", "error": {
+            "type": "private provider label", "message": "private provider payload",
+        }})
+    terminal = {"state": "failed", "elapsed_seconds": 2.345, "steps": 2, "stop_reason": stop_reason}
+    events.append({"type": "review_phase", "phase": phase, **terminal})
+    engine, state = engine_factory(exit_code=1, events=events)
+    monkeypatch.setenv("CSCS_INFERENCE_KEY", "phase-failure-test")
+    with pytest.raises(ValueError) as failure:
+        runner.run_review(engine=str(engine), image="unused", proxy_image="unused", **review_inputs)
+    diagnostic = json.loads((tmp_path / "events.diagnostics.json").read_text())
+    assert diagnostic["status"] == "failed"
+    assert diagnostic["failure"] == "reviewer_exit"
+    assert diagnostic["phases"] == {phase: terminal}
+    assert phase in diagnostic["failure_reason"]
+    assert reason_fragment in diagnostic["failure_reason"]
+    assert diagnostic["failure_reason"] in str(failure.value)
+    assert diagnostic["cleanup"] == "completed"
+    resources = json.loads(state.read_text())
+    assert not resources["containers"] and not resources["network"]
+    captured = capfd.readouterr()
+    assert "private" not in captured.out + captured.err + str(failure.value)
+    summary, = [line for line in captured.out.splitlines() if f"phase={phase}; state=failed" in line]
+    assert "elapsed_seconds=2.345" in summary
+    assert "steps=2" in summary
+    assert f"stop_reason={stop_reason}" in summary
+    assert "last_finish" not in diagnostic
+
+
+@pytest.mark.parametrize("error", [
+    {"type": "provider.transport", "message": "Response chunk timeout", "status": 200},
+    {"type": "provider.api", "message": "Unavailable", "status": 503},
+])
+def test_phase_cause_does_not_replace_provider_timeout_or_status(tmp_path, runner, error):
+    """Give detailed provider timeout and HTTP evidence precedence over a phase's generic error."""
+    diagnostic = completed_progress_scan(
+        runner, tmp_path / "events.jsonl",
+        b"".join(json.dumps(event).encode() + b"\n" for event in [
+            {"type": "review_phase", "phase": "final", "state": "start"},
+            {"type": "error", "error": error},
+            {"type": "review_phase", "phase": "final", "state": "failed",
+             "elapsed_seconds": 1, "steps": 0, "stop_reason": "error"},
+        ]),
+    )
+    diagnostic["failure"] = "reviewer_exit"
+    without_terminal = dict(diagnostic, phases={})
+    assert runner._failure_reason(diagnostic) == runner._failure_reason(without_terminal)
+    assert f"HTTP {error['status']}" in runner._failure_reason(diagnostic)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "interrupted", "cleanup_failed"])
+def test_phase_cause_keeps_host_failure_reasons_distinct(tmp_path, runner, failure):
+    """Do not replace host-wide deadline, interruption, or cleanup failures with terminal phase causes."""
+    diagnostic = completed_progress_scan(
+        runner, tmp_path / "events.jsonl",
+        b'{"type":"review_phase","phase":"inspection","state":"failed",'
+        b'"elapsed_seconds":3,"steps":1,"stop_reason":"time_limit"}\n',
+    )
+    diagnostic["failure"] = failure
+    assert runner._failure_reason(diagnostic) == runner._failure_reason({"failure": failure})
 
 
 def test_hanging_reviewer_is_killed_and_container_cleanup_is_bounded(

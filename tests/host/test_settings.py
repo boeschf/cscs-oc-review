@@ -118,12 +118,14 @@ def test_rejects_duplicate_and_nested_mount_paths(paths):
 
 
 def test_sibling_mounts_and_explicit_destination():
-    """Allow distinct siblings and an explicit safe destination for a URL with a complex path."""
+    """Allow sibling mounts; require an explicit portable destination for a decoded space in the URL path."""
     entries = [{"url": URL, "ref": "main", "mount-path": path}
                for path in ("/references/repo", "/references/repository")]
     assert settings.normalize({"references": entries})["references"] == entries
     entry = {"url": "https://example.invalid/a%20b.git", "ref": "main", "mount-path": "/references/custom"}
     assert settings.normalize({"references": [entry]})["references"] == [entry]
+    with pytest.raises(ValueError):
+        settings.normalize({"references": [{"url": entry["url"], "ref": entry["ref"]}]})
     with pytest.raises(ValueError):
         settings.normalize({"references": [{"url": "https://example.invalid/../repo.git", "ref": "main"}]})
 

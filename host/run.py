@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter, deque
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -25,7 +26,7 @@ from host.credential_proxy import CredentialProxy, load_policy
 from host.container_policy import BASELINE_FLAGS
 
 
-_FINISH_REASONS = {"stop", "end_turn", "length", "tool-calls", "content-filter", "error", "unknown"}
+_PHASE_STOP_REASONS = {"normal_exit", "time_limit", "iteration_limit", "output_limit", "error", "interrupted"}
 _TOOL_NAMES = {"execute", "glob", "grep", "question", "read", "shell",
                "skill", "subagent", "webfetch", "websearch"}
 _TOOL_STATUSES = {"pending", "running", "completed", "error"}
@@ -88,18 +89,33 @@ def _failure_reason(diagnostic):
     """Describe a failure using fixed labels and HTTP status, never provider or model text."""
     failure = diagnostic.get("failure")
     errors = diagnostic.get("errors", [])
-    if failure == "reviewer_exit" and errors:
-        error = errors[-1]
-        reason = {
-            "response_headers": "Timed out waiting for inference response headers.",
-            "response_chunk": "Timed out waiting for inference response data (stream idle timeout).",
-            "response_complete": "The inference request exceeded its total response timeout.",
-            "http_status": "The inference endpoint returned an HTTP timeout.",
-            "unspecified": "The reviewer reported a timeout.",
-        }.get(error["timeout"], "The reviewer reported an error.")
-        if error["http_status"] is not None:
-            reason += f" HTTP {error['http_status']}."
-        return reason
+    if failure == "reviewer_exit":
+        if errors:
+            error = errors[-1]
+            reason = {
+                "response_headers": "Timed out waiting for inference response headers.",
+                "response_chunk": "Timed out waiting for inference response data (stream idle timeout).",
+                "response_complete": "The inference request exceeded its total response timeout.",
+                "http_status": "The inference endpoint returned an HTTP timeout.",
+                "unspecified": "The reviewer reported a timeout.",
+            }.get(error["timeout"])
+            if reason is not None or error["http_status"] is not None:
+                reason = reason or "The reviewer reported an error."
+                if error["http_status"] is not None:
+                    reason += f" HTTP {error['http_status']}."
+                return reason
+        phase = diagnostic.get("phase")
+        if phase in ("inspection", "final"):
+            stop_reason = diagnostic.get("phases", {}).get(phase, {}).get("stop_reason")
+            reason = {
+                "time_limit": f"The {phase} phase reached its time limit.",
+                "interrupted": f"The {phase} phase was interrupted.",
+                "error": f"The {phase} phase failed.",
+            }.get(stop_reason)
+            if reason is not None:
+                return reason
+        if errors:
+            return "The reviewer reported an error."
     return {
         "timeout": "The review exceeded its execution deadline.",
         "interrupted": "The review was interrupted.",
@@ -138,7 +154,7 @@ def _report_progress(output, stopped, started, progress_report_seconds, diagnost
     previous = 0
     counts = Counter()
     tool_counts = Counter()
-    last_finish = "none"
+    phases = {}
     phase = "none"
     errors = deque(maxlen=_ERROR_DETAIL_LIMIT)
     # These are host credentials, not values taken from untrusted model output.
@@ -171,7 +187,7 @@ def _report_progress(output, stopped, started, progress_report_seconds, diagnost
                     continue
                 try:
                     event = json.loads(line)
-                except (json.JSONDecodeError, UnicodeDecodeError):
+                except (ValueError, UnicodeDecodeError):
                     counts["invalid"] += 1
                     continue
                 kind = event.get("type") if isinstance(event, dict) else None
@@ -179,15 +195,30 @@ def _report_progress(output, stopped, started, progress_report_seconds, diagnost
                     counts["unknown"] += 1
                     continue
                 counts[kind] += 1
-                if kind == "step_finish":
-                    part = event.get("part")
-                    reason = part.get("reason") if isinstance(part, dict) else None
-                    last_finish = reason if isinstance(reason, str) and reason in _FINISH_REASONS else "other"
-                elif kind == "tool_use":
+                if kind == "tool_use":
                     tool_counts[_tool_result(event.get("part"))] += 1
                 elif kind == "review_phase":
                     value = event.get("phase")
                     phase = value if isinstance(value, str) and value in ("inspection", "final") else "other"
+                    state = event.get("state")
+                    if phase in ("inspection", "final") and isinstance(state, str) and state in ("end", "failed"):
+                        elapsed = event.get("elapsed_seconds")
+                        if (type(elapsed) not in (int, float) or elapsed < 0
+                                or (type(elapsed) is float and not math.isfinite(elapsed))):
+                            elapsed = None
+                        steps = event.get("steps")
+                        steps = steps if type(steps) is int and steps >= 0 else None
+                        reason = event.get("stop_reason")
+                        reason = (reason if isinstance(reason, str) and reason in _PHASE_STOP_REASONS
+                                  else "unknown")
+                        phases[phase] = {
+                            "state": state, "elapsed_seconds": elapsed,
+                            "steps": steps, "stop_reason": reason,
+                        }
+                        print(f"review runner: phase={phase}; state={state}; "
+                              f"elapsed_seconds={elapsed if elapsed is not None else 'unknown'}; "
+                              f"steps={steps if steps is not None else 'unknown'}; stop_reason={reason}",
+                              flush=True)
                 elif kind == "error":
                     errors.append(_error_detail(event.get("error"), phase, secrets))
             # Only fixed labels reach logs, never arguments, errors, output, or model text.
@@ -203,14 +234,14 @@ def _report_progress(output, stopped, started, progress_report_seconds, diagnost
                 )
             if diagnostic is not None:
                 diagnostic.update(events=dict(counts), tools=dict(tool_counts), phase=phase,
-                                  last_finish=last_finish, stdout_bytes=size,
+                                  phases=dict(phases), stdout_bytes=size,
                                   errors=list(errors), summary_complete=finished)
             if finished:
-                print(f"review runner: final {summary}; phase={phase}; last_finish={last_finish}", flush=True)
+                print(f"review runner: final {summary}; phase={phase}", flush=True)
                 return
             elapsed = int(time.monotonic() - started)
             print(f"review runner: running; elapsed={elapsed}s; stdout={size} bytes (+{size - previous}); "
-                  f"{summary}; phase={phase}; last_finish={last_finish}", flush=True)
+                  f"{summary}; phase={phase}", flush=True)
             previous = size
 
 def _stop_process(process, grace):
@@ -365,7 +396,7 @@ def run_review(engine, image, checkout, context, events, instructions, config_di
         diagnostic = {
             "status": "running", "failure": "none", "exit_code": None,
             "cleanup": "not_needed", "process_cleanup": "not_needed",
-            "events": {}, "tools": {}, "phase": "none", "last_finish": "none",
+            "events": {}, "tools": {}, "phase": "none", "phases": {},
             "stdout_bytes": 0, "summary_complete": False, "elapsed_seconds": 0,
             "proxy_status": "not_started",
             "errors": [],
