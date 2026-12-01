@@ -17,7 +17,10 @@ function exercise(t, scenario) {
   mkdirSync(bin);
   mkdirSync(join(root, 'opencode'));
   writeFileSync(join(root, 'opencode', 'opencode.json'), JSON.stringify({
-    model: 'fixture/reviewer', agents: { 'grumpy-reviewer': { steps: 2 } },
+    model: 'fixture/reviewer', agents: {
+      'grumpy-reviewer': { steps: scenario === 'length-then-continue' ? 3 : 2 },
+      'review-finalizer': { steps: 2 },
+    },
   }));
   // Resolve the image's logical read-only input paths inside this fixture only.
   // No test creates or modifies the shared /input tree.
@@ -126,7 +129,7 @@ if (scenario === 'large-context' && !final) {
   } });
 }
 if (!final && scenario === 'timeout-no-tools') await stall();
-if (!final && scenario === 'cancel') {
+if ((!final && scenario === 'cancel') || (final && scenario === 'cancel-final')) {
   // A CLI can exit cleanly while handling cancellation; that must not authorize finalization.
   process.once('SIGTERM', () => process.exit(0));
   process.kill(process.ppid, 'SIGTERM');
@@ -135,7 +138,12 @@ if (!final && scenario === 'cancel') {
   // Wait for cancellation or the fixture's emergency exit, not normal phase completion.
   await new Promise(() => {});
 }
-if ((!final && scenario === 'inspection-error') || (final && scenario === 'final-error')) {
+if ((!final && scenario === 'inspection-error') ||
+    (final && ['final-error', 'final-limit-error'].includes(scenario))) {
+  if (scenario === 'final-limit-error') {
+    emit(event('step_start'));
+    emit(event('step_finish', { part: { reason: 'length' } }));
+  }
   emit({ type: 'error', error: { message: 'Provider failure' } }); process.exit(0);
 }
 if (!final && scenario !== 'no-inspection-tools' && scenario !== 'large-context') {
@@ -152,9 +160,20 @@ if (!final && scenario !== 'no-inspection-tools' && scenario !== 'large-context'
     } });
   }
 }
-if ((!final && scenario === 'timeout-inspection') || (final && scenario === 'timeout-final')) await stall();
-if (!final && scenario === 'length-inspection') emit(event('step_finish', { part: { reason: 'length' } }));
-if (!final && scenario === 'steps-inspection') emit(event('step_start'));
+if ((!final && ['timeout-inspection', 'timeout-limit-inspection'].includes(scenario)) ||
+    (final && scenario === 'timeout-final')) {
+  if (scenario === 'timeout-limit-inspection') {
+    emit(event('step_start'));
+    emit(event('step_finish', { part: { reason: 'length' } }));
+  }
+  if (final) emit(event('text'));
+  await stall();
+}
+if ((!final && ['steps-inspection', 'length-steps-inspection'].includes(scenario)) ||
+    (final && scenario === 'steps-final')) emit(event('step_start'));
+if ((!final && ['length-inspection', 'length-steps-inspection', 'length-then-continue'].includes(scenario)) ||
+    (final && scenario === 'length-final')) emit(event('step_finish', { part: { reason: 'length' } }));
+if (!final && scenario === 'length-then-continue') emit(event('step_start'));
 if (final && scenario === 'changed-session') emit(event('text', { sessionID: 'unrelated-session' }));
 else if (final && scenario === 'final-tool') { emit(event('tool_use')); emit(event('text')); }
 else if (final && scenario === 'large-context') {
@@ -166,7 +185,7 @@ else if (final && scenario === 'large-context') {
 }
 else emit(event('text'));
 // The pinned CLI's reconciliation path can return final text without step_finish.
-if (!final && scenario === 'inspection-exit') process.exit(7);
+if ((!final && scenario === 'inspection-exit') || (final && scenario === 'final-exit')) process.exit(7);
 `, { mode: 0o700 });
   const calls = join(root, 'calls');
   const harness = join(root, 'run.mjs');
@@ -179,6 +198,7 @@ catch (error) { console.error(error.message); process.exitCode = error.exitCode 
   };
   const result = spawnSync(process.execPath, [harness], { env, encoding: 'utf8', timeout: 10000 });
   assert.ifError(result.error);
+  // Parse only the real runner's event stream; stderr remains available for failure assertions.
   const events = result.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
   return {
     ...result, events, calls: readFileSync(calls, 'utf8').trim().split('\n'), expected,
@@ -187,34 +207,60 @@ catch (error) { console.error(error.message); process.exitCode = error.exitCode 
   };
 }
 
+// Check a single terminal boundary without relying on machine-specific elapsed times.
+function assertPhase(result, phase, state, stopReason, steps) {
+  // Exclude CLI content events when checking the runner-owned phase lifecycle.
+  const markers = result.events.filter(event => event.type === 'review_phase' && event.phase === phase);
+  // A failure must replace, rather than follow, a successful terminal marker.
+  assert.deepEqual(markers.map(event => event.state), ['start', state]);
+  const terminal = markers[1];
+  assert.equal(terminal.stop_reason, stopReason);
+  assert.equal(terminal.steps, steps);
+  assert.equal(typeof terminal.elapsed_seconds, 'number');
+  assert.ok(Number.isFinite(terminal.elapsed_seconds) && terminal.elapsed_seconds >= 0);
+  if (state === 'failed') assert.equal(terminal.incomplete, undefined);
+  return terminal;
+}
+
 for (const scenario of ['inspection-error', 'inspection-exit', 'malformed', 'no-session', 'spoofed-phase', 'cancel',
                         'no-inspection-tools', 'failed-inspection-tools', 'wrapped-inspection-error',
                         'nonzero-inspection-exit', 'only-websearch']) {
+  // Inspect errors, protocol violations, and cancellation must all remain fatal.
   test(`failed inspection never starts finalization: ${scenario}`, t => {
     const result = exercise(t, scenario);
     assert.notEqual(result.status, 0);
     assert.deepEqual(result.calls, ['inspection']);
+    const steps = ['malformed', 'no-session', 'spoofed-phase'].includes(scenario) ? 0 : 1;
+    assertPhase(result, 'inspection', 'failed', scenario === 'cancel' ? 'interrupted' : 'error', steps);
+    if (scenario === 'cancel') assert.equal(result.status, 143);
+    // Failed inspection cannot emit any final-phase boundary.
     assert.ok(!result.events.some(event => event.type === 'review_phase' && event.phase === 'final'));
   });
 }
 
-for (const scenario of ['final-error', 'changed-session', 'final-tool']) {
+for (const scenario of ['final-error', 'final-limit-error', 'final-exit', 'changed-session', 'final-tool', 'cancel-final']) {
+  // Even complete-looking text cannot override fatal finalization or cancellation.
   test(`invalid finalization cannot complete a publishable stream: ${scenario}`, t => {
     const result = exercise(t, scenario);
     assert.notEqual(result.status, 0);
     assert.deepEqual(result.calls, ['inspection', 'final']);
-    assert.ok(result.events.some(event => event.type === 'review_phase' && event.phase === 'inspection' && event.state === 'end'));
-    assert.ok(!result.events.some(event => event.type === 'review_phase' && event.phase === 'final' && event.state === 'end'));
+    assertPhase(result, 'inspection', 'end', 'normal_exit', 1);
+    assertPhase(result, 'final', 'failed', scenario === 'cancel-final' ? 'interrupted' : 'error',
+      scenario === 'final-limit-error' ? 2 : 1);
+    if (scenario === 'cancel-final') assert.equal(result.status, 143);
   });
 }
 
+// Successful local evidence still permits normal completion after an unrelated tool failure.
 test('a failed tool does not block finalization after successful inspection', t => {
   const result = exercise(t, 'failed-then-success');
   assert.equal(result.status, 0);
   assert.deepEqual(result.calls, ['inspection', 'final']);
-  assert.ok(result.events.some(event => event.type === 'review_phase' && event.phase === 'final' && event.state === 'end'));
+  assertPhase(result, 'inspection', 'end', 'normal_exit', 1);
+  assertPhase(result, 'final', 'end', 'normal_exit', 1);
 });
 
+// A large real input must remain inspectable without attachments or mutation.
 test('context beyond the attachment limit remains accessible to inspection and finalization', t => {
   const result = exercise(t, 'large-context');
   assert.ok(result.expected.contextBytes > 10 * 1024 * 1024);
@@ -230,38 +276,79 @@ test('context beyond the attachment limit remains accessible to inspection and f
   ]);
   assert.equal(evidence.source.sha256, result.expected.sourceHash);
   assert.equal(evidence.source.bytes, result.expected.sourceBytes);
+  // Read final text only after the runner authorizes entry to finalization.
   const finalStart = result.events.findIndex(event =>
     event.type === 'review_phase' && event.phase === 'final' && event.state === 'start');
   assert.ok(finalStart >= 0);
+  // Match the final response to independently observed read-tool evidence.
   const review = result.events.slice(finalStart).find(event => event.type === 'text').part.text;
   assert.equal(review, `Reviewed ${result.expected.contextBytes} context bytes (SHA-256 ${result.expected.contextHash}) and source SHA-256 ${result.expected.sourceHash}.`);
-  assert.ok(result.events.some(event =>
-    event.type === 'review_phase' && event.phase === 'final' && event.state === 'end'));
+  assertPhase(result, 'inspection', 'end', 'normal_exit', 1);
+  assertPhase(result, 'final', 'end', 'normal_exit', 1);
+  // Neither phase was interrupted or capped in this large-input scenario.
   assert.ok(!result.events.some(event => event.incomplete));
 });
 
-for (const scenario of ['timeout-inspection', 'length-inspection', 'steps-inspection']) {
+for (const [scenario, reason, steps] of [
+  ['timeout-inspection', 'time_limit', 1],
+  ['timeout-limit-inspection', 'time_limit', 2],
+  ['length-inspection', 'output_limit', 1],
+  ['length-steps-inspection', 'output_limit', 2],
+  ['steps-inspection', 'iteration_limit', 2],
+]) {
+  // Bound-triggered inspection remains publishable only after evidence and finalization.
   test(`interrupted inspection finalizes with an incomplete marker: ${scenario}`, t => {
     const result = exercise(t, scenario);
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(result.calls, ['inspection', 'final']);
-    assert.ok(result.events.some(event => event.type === 'review_phase' &&
-      event.phase === 'inspection' && event.state === 'end' && event.incomplete === true));
-    assert.ok(result.events.some(event => event.type === 'review_phase' &&
-      event.phase === 'final' && event.state === 'end'));
+    const inspection = assertPhase(result, 'inspection', 'end', reason, steps);
+    assert.equal(inspection.incomplete, true);
+    if (reason === 'time_limit') assert.ok(inspection.elapsed_seconds > 0);
+    assertPhase(result, 'final', 'end', 'normal_exit', 1);
   });
 }
 
+// A deadline explains the stop but does not turn missing evidence into success.
 test('a deadline without source inspection cannot produce a review', t => {
   const result = exercise(t, 'timeout-no-tools');
   assert.notEqual(result.status, 0);
   assert.deepEqual(result.calls, ['inspection']);
+  assertPhase(result, 'inspection', 'failed', 'time_limit', 1);
 });
 
+// Finalization deadlines invalidate even text emitted before the forced group shutdown.
 test('a finalization deadline never marks partial text complete', t => {
   const result = exercise(t, 'timeout-final');
   assert.notEqual(result.status, 0);
   assert.deepEqual(result.calls, ['inspection', 'final']);
-  assert.ok(!result.events.some(event => event.type === 'review_phase' &&
-    event.phase === 'final' && event.state === 'end'));
+  assertPhase(result, 'inspection', 'end', 'normal_exit', 1);
+  const final = assertPhase(result, 'final', 'failed', 'time_limit', 1);
+  assert.ok(final.elapsed_seconds > 0);
+  // Confirm the fixture really emitted partial final text before its deadline.
+  const finalStart = result.events.findIndex(event =>
+    event.type === 'review_phase' && event.phase === 'final' && event.state === 'start');
+  assert.ok(result.events.slice(finalStart).some(event => event.type === 'text'));
+});
+
+for (const [scenario, reason, steps] of [
+  ['length-final', 'output_limit', 1], ['steps-final', 'iteration_limit', 2],
+]) {
+  // Telemetry must not add a new publication failure policy for finalizer caps.
+  test(`normal finalizer exit retains its actual cap cause: ${scenario}`, t => {
+    const result = exercise(t, scenario);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.calls, ['inspection', 'final']);
+    assertPhase(result, 'inspection', 'end', 'normal_exit', 1);
+    assertPhase(result, 'final', 'end', reason, steps);
+  });
+}
+
+// A new iteration invalidates an earlier output cap, including when the CLI omits step_finish.
+test('inspection continuation clears a stale output-limit finish reason', t => {
+  const result = exercise(t, 'length-then-continue');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.calls, ['inspection', 'final']);
+  const inspection = assertPhase(result, 'inspection', 'end', 'normal_exit', 2);
+  assert.equal(inspection.incomplete, undefined);
+  assertPhase(result, 'final', 'end', 'normal_exit', 1);
 });

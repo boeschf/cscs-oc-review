@@ -18,7 +18,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("GitHub API redirects are not allowed")
 
 
-def _request(path, data, *, origin, content_type, method):
+def _request(path, data, *, origin, content_type, method, timeout):
     """Send one authenticated request to a fixed origin and decode its JSON response."""
     if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
         raise ValueError("GitHub API path must start with a single slash")
@@ -34,23 +34,24 @@ def _request(path, data, *, origin, content_type, method):
                  "Content-Type": content_type},
         data=data, method=method,
     )
-    with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as response:
+    with urllib.request.build_opener(NoRedirect()).open(
+            request, timeout=timeout) as response:
         return json.load(response)
 
 
-def github_api(path, payload=None):
+def github_api(path, payload=None, *, timeout):
     """GET or POST JSON to api.github.com; read GH_TOKEN for each request."""
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     return _request(path, data, origin="https://api.github.com", content_type="application/json",
-                    method="GET" if payload is None else "POST")
+                    method="GET" if payload is None else "POST", timeout=timeout)
 
 
-def upload_asset(path, content):
+def upload_asset(path, content, *, timeout):
     """POST unchanged asset bytes to uploads.github.com and decode its JSON response."""
     if not isinstance(content, bytes):
         raise ValueError("release asset content must be bytes")
     return _request(path, content, origin="https://uploads.github.com",
-                    content_type="application/octet-stream", method="POST")
+                    content_type="application/octet-stream", method="POST", timeout=timeout)
 
 
 def rest_pages(api, path, *, params=None, items_key=None):

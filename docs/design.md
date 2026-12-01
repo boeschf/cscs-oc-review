@@ -17,7 +17,7 @@ flowchart LR
 
 Authorization precedes the receipt reaction and per-PR cancellation.
 The worker checks the command and current requester permission again before inference.
-Only `review` checks out source or receives the inference key.
+Only `review` checks out consumer source or receives the inference key.
 `publish` runs only after a successful review.
 `finish` updates request reactions after success or failure, but skips cancellation and requests whose acknowledgement job was skipped.
 Retrying a failed `finish` job does not rerun successful publication.
@@ -28,8 +28,9 @@ Keep cancellation in the entry workflow; sharing its concurrency group with a ca
 | Runner directory | Selected source | Use |
 | --- | --- | --- |
 | `reviewer-source/` | `job.workflow_repository` and `job.workflow_sha` | Trusted executable helpers and configuration |
-| `repository-default/` | Consumer default branch | Instruction files only |
+| `repository-default/` | Consumer default branch | Consumer YAML and selected instruction files |
 | `pr-source/` | Consumer repository at the API-selected PR-head SHA | Untrusted review data |
+| `reference-material/files/` under runner temporary storage | Anonymous HTTPS repositories at resolved commits | Read-only reference data |
 
 The PR head is fetched from the consumer repository, not directly from its fork.
 The fork name is display metadata and may be null for a deleted fork.
@@ -39,6 +40,12 @@ Imports must not resolve from the PR checkout.
 Validated PR base/head SHAs determine the merge base; the PR base need not be the default branch.
 Git helpers disable hooks, external diff drivers, and text converters.
 Checkouts do not retain Git credentials.
+
+One preparation command validates consumer YAML and builds a fresh input tree before inference.
+Reference fetches use a private empty home, no inherited credentials, disabled hooks/helpers/redirects, and fixed shallow depth.
+Every snapshot is checked out at its resolved commit, stripped of `.git`, and checked for unsafe symlinks before use.
+The prepared metadata is rendered as factual provenance in the review context; it is not an instruction source.
+Settings and timings remain in memory during preparation; only reference metadata and completed reviewer inputs are persisted.
 
 Instruction assembly validates every selected source before writing a bundle outside the checkout.
 It preserves file contents, labels source paths, logs paths rather than contents, and includes a duplicate resolved source only as review-specific guidance.
@@ -55,11 +62,14 @@ The canonical upstream and allowed routes are defined in [config/credential-prox
 The reviewer receives no GitHub/Actions token, SSH agent, host home directory, or Docker socket.
 It runs as UID/GID 1000 with a read-only root filesystem, dropped capabilities, and `no-new-privileges`.
 Source and supplied inputs are read-only mounts; `/work` and `/tmp` are private writable scratch space.
+The reviewer mounts supplied snapshots at `/references`; the credential proxy does not mount them.
+Runtime configuration permits inspection of only the supplied reference paths and descendants as additional external directories; the finalizer retains its tools-denied policy.
 The proxy and reviewer use separate containers on a per-run network.
 The proxy has no published ports, admin API, autosave, payload logs, or retries.
 Neither container receives the Docker socket.
 
-The launcher snapshots inputs, enforces the host deadline, and compares `HEAD` and Git status before and after execution.
+The launcher copies context, instructions, and runtime configuration into private staging, enforces the host deadline, and compares `HEAD` and Git status before and after execution.
+Artifact paths must not overwrite source, context, instructions, configuration, references, or other artifacts; existing outputs with multiple hard links are rejected.
 It attempts bounded cleanup of both containers, the network, and private configuration on success, failure, or cancellation.
 Container isolation assumes a trusted runner, container engine, kernel, and inference upstream.
 A container escape or an upstream response that echoes the real key can expose credentials.

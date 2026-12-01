@@ -14,8 +14,6 @@ from host.container_policy import BASELINE_FLAGS
 _PORT = 8080
 _ALIAS = "credential-proxy"
 _LABEL = "org.cscs.review.run"
-# Per-command deadline, not a polling interval or a total cleanup budget.
-_CONTAINER_COMMAND_TIMEOUT_SECONDS = 30
 
 
 def load_policy(content):
@@ -88,8 +86,8 @@ def configuration(policy, token, key):
 class CredentialProxy:
     """Own run-labelled containers and network; leave reviewer internet access unrestricted."""
 
-    def __init__(self, engine, image, run_id, directory, policy, key, deadline):
-        """Bind run-scoped resources and credentials to the proxy startup deadline."""
+    def __init__(self, engine, image, run_id, directory, policy, key, deadline, *, command_timeout):
+        """Bind run-scoped credentials, startup deadline, and per-command cleanup cap."""
         self.engine = engine
         self.image = image
         self.label = f"{_LABEL}={run_id}"
@@ -101,11 +99,12 @@ class CredentialProxy:
         self.policy = policy
         self.key = key
         self.deadline = deadline
+        self.command_timeout = command_timeout
 
     def _run(self, arguments, *, capture=False, cleanup=False):
         """Bound one engine command; cleanup retains a fresh deadline after startup expiry."""
-        timeout = (_CONTAINER_COMMAND_TIMEOUT_SECONDS if cleanup else
-                   min(_CONTAINER_COMMAND_TIMEOUT_SECONDS, self.deadline - time.monotonic()))
+        timeout = (self.command_timeout if cleanup else
+                   min(self.command_timeout, self.deadline - time.monotonic()))
         if timeout <= 0:
             raise subprocess.TimeoutExpired(arguments, 0)
         return subprocess.run(
@@ -144,6 +143,7 @@ class CredentialProxy:
                     raise ValueError("credential proxy exited before readiness") from None
                 if time.monotonic() >= self.deadline:
                     raise subprocess.TimeoutExpired("credential proxy readiness", 0) from None
+                # Polling cadence only; the startup deadline bounds the overall wait.
                 time.sleep(min(0.1, max(0, self.deadline - time.monotonic())))
 
     def cleanup(self):

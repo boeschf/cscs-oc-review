@@ -57,9 +57,32 @@ const server = https.createServer({
     event({content: 'second'}, 'stop');
   } else if (!inspected && body.tool_choice !== 'none') {
     inspected = true;
-    const command = `node -e 'const fs=require("node:fs"); let writable=false; try { fs.writeFileSync("/input/pr-source/app.py", "changed"); writable=true; } catch {} const boundary={realKeyPresent:!!process.env.CSCS_INFERENCE_KEY,githubTokenPresent:!!process.env.GITHUB_TOKEN,proxyTokenPresent:!!process.env.CSCS_REVIEW_PROXY_TOKEN,proxyConfigVisible:fs.existsSync("/etc/caddy/proxy.json"),sourceWritable:writable,uid:process.getuid()}; console.log("PROXY_BOUNDARY:"+Buffer.from(JSON.stringify(boundary)).toString("base64")); console.log(fs.readFileSync("/input/pr-source/app.py","utf8"));'`;
-    event({tool_calls: [{index: 0, id: 'inspect-source', type: 'function',
-      function: {name: 'shell', arguments: JSON.stringify({command})}}]}, 'tool_calls');
+    const command = `node <<'NODE'
+const fs = require("node:fs");
+let sourceWritable = false;
+let referenceWritable = false;
+try { fs.writeFileSync("/input/pr-source/app.py", "changed"); sourceWritable = true; } catch {}
+try { fs.writeFileSync("/references/fixture/schema.txt", "changed"); referenceWritable = true; } catch {}
+const boundary = {
+  realKeyPresent: !!process.env.CSCS_INFERENCE_KEY, githubTokenPresent: !!process.env.GITHUB_TOKEN,
+  proxyTokenPresent: !!process.env.CSCS_REVIEW_PROXY_TOKEN,
+  proxyConfigVisible: fs.existsSync("/etc/caddy/proxy.json"),
+  referenceGitVisible: fs.existsSync("/references/fixture/.git"),
+  referenceMetadataVisible: fs.existsSync("/references/metadata.json"),
+  sourceWritable, referenceWritable, uid: process.getuid(),
+};
+console.log("PROXY_BOUNDARY:" + Buffer.from(JSON.stringify(boundary)).toString("base64"));
+console.log(fs.readFileSync("/input/pr-source/app.py", "utf8"));
+NODE`;
+    // Use the actual read-tool schema supplied by the pinned CLI, not a copied argument name.
+    const readTool = body.tools.find(tool => tool.function.name === 'read');
+    const [pathParameter] = readTool.function.parameters.required;
+    event({tool_calls: [
+      {index: 0, id: 'inspect-source', type: 'function',
+        function: {name: 'shell', arguments: JSON.stringify({command})}},
+      {index: 1, id: 'inspect-reference', type: 'function',
+        function: {name: 'read', arguments: JSON.stringify({[pathParameter]: '/references/fixture/schema.txt'})}},
+    ]}, 'tool_calls');
   } else {
     event({content: body.tool_choice === 'none'
       ? '## Summary\n\nCredential proxy fixture review.\n' : 'Inspection complete.'}, 'stop');

@@ -5,9 +5,7 @@ import re
 
 REPOSITORY = "eth-cscs/cscs-oc-review"
 REVIEW_WORKFLOW = REPOSITORY + "/.github/workflows/review.yml"
-DEFAULT_CALLER_ASSET = "cscs-review.yml"
-WEB_CALLER_ASSET = "cscs-review-web.yml"
-CALLER_VARIANTS = ((DEFAULT_CALLER_ASSET, False), (WEB_CALLER_ASSET, True))
+CALLER_ASSET = "cscs-review.yml"
 CALLER_PATH = ".github/workflows/cscs-review.yml"
 
 

@@ -17,15 +17,16 @@ import time
 import uuid
 from urllib.parse import quote, quote_plus
 
-from host.context import git, worktree_root
+from common import limits as runtime_limits
+from host.git import git, worktree_root
+from host import references
+from host.settings import REFERENCE_ROOT
 from host.extract import EVENT_TYPES
 from host.credential_proxy import CredentialProxy, load_policy
 from host.container_policy import BASELINE_FLAGS
 
 
-# Reporting cadence only; this does not impose a command or execution deadline.
-_PROGRESS_REPORT_INTERVAL_SECONDS = 30
-_FINISH_REASONS = {"stop", "end_turn", "length", "tool-calls", "content-filter", "error", "unknown"}
+_PHASE_STOP_REASONS = {"normal_exit", "time_limit", "iteration_limit", "output_limit", "error", "interrupted"}
 _TOOL_NAMES = {"execute", "glob", "grep", "question", "read", "shell",
                "skill", "subagent", "webfetch", "websearch"}
 _TOOL_STATUSES = {"pending", "running", "completed", "error"}
@@ -69,7 +70,7 @@ def _error_detail(error, phase, secrets):
     if any(word in description for word in ("timed out", "timeout", "deadline exceeded")):
         if "response headers" in description:
             timeout = "response_headers"
-        elif "chunk" in description:
+        elif "chunk" in description or "response data" in description:
             timeout = "response_chunk"
         elif "response to complete" in description:
             timeout = "response_complete"
@@ -82,6 +83,49 @@ def _error_detail(error, phase, secrets):
         "message": message[:_ERROR_MESSAGE_LIMIT],
         "message_truncated": len(message) > _ERROR_MESSAGE_LIMIT,
     }
+
+
+def _failure_reason(diagnostic):
+    """Describe a failure using fixed labels and HTTP status, never provider or model text."""
+    failure = diagnostic.get("failure")
+    errors = diagnostic.get("errors", [])
+    if failure == "reviewer_exit":
+        if errors:
+            error = errors[-1]
+            reason = {
+                "response_headers": "Timed out waiting for inference response headers.",
+                "response_chunk": "Timed out waiting for inference response data (stream idle timeout).",
+                "response_complete": "The inference request exceeded its total response timeout.",
+                "http_status": "The inference endpoint returned an HTTP timeout.",
+                "unspecified": "The reviewer reported a timeout.",
+            }.get(error["timeout"])
+            if reason is not None or error["http_status"] is not None:
+                reason = reason or "The reviewer reported an error."
+                if error["http_status"] is not None:
+                    reason += f" HTTP {error['http_status']}."
+                return reason
+        phase = diagnostic.get("phase")
+        if phase in ("inspection", "final"):
+            stop_reason = diagnostic.get("phases", {}).get(phase, {}).get("stop_reason")
+            reason = {
+                "time_limit": f"The {phase} phase reached its time limit.",
+                "interrupted": f"The {phase} phase was interrupted.",
+                "error": f"The {phase} phase failed.",
+            }.get(stop_reason)
+            if reason is not None:
+                return reason
+        if errors:
+            return "The reviewer reported an error."
+    return {
+        "timeout": "The review exceeded its execution deadline.",
+        "interrupted": "The review was interrupted.",
+        "proxy_setup": "Credential proxy startup failed.",
+        "cleanup_failed": "Review container or network cleanup failed.",
+        "checkout_changed": "The source checkout changed during review.",
+        "checkout_check_error": "The source checkout integrity check failed.",
+        "runner_error": "Reviewer process execution failed.",
+        "reviewer_exit": "The reviewer exited without a reported provider error.",
+    }.get(failure, "The review did not complete.")
 
 
 def _tool_result(part):
@@ -105,12 +149,12 @@ def _tool_result(part):
     return f"{name}/{status}"
 
 
-def _report_progress(output, stopped, started, diagnostic=None, private_values=()):
+def _report_progress(output, stopped, started, progress_report_seconds, diagnostic=None, private_values=()):
     """Report fixed-label progress periodically and collect bounded private diagnostics."""
     previous = 0
     counts = Counter()
     tool_counts = Counter()
-    last_finish = "none"
+    phases = {}
     phase = "none"
     errors = deque(maxlen=_ERROR_DETAIL_LIMIT)
     # These are host credentials, not values taken from untrusted model output.
@@ -127,7 +171,7 @@ def _report_progress(output, stopped, started, diagnostic=None, private_values=(
     # A separate descriptor keeps reads from moving the container's stdout write position.
     with open(output.name, "rb") as events:
         while True:
-            finished = stopped.wait(_PROGRESS_REPORT_INTERVAL_SECONDS)
+            finished = stopped.wait(progress_report_seconds)
             # Bound each scan so a busy producer cannot delay cancellation.
             size = os.stat(output.name).st_size
             while events.tell() < size:
@@ -143,7 +187,7 @@ def _report_progress(output, stopped, started, diagnostic=None, private_values=(
                     continue
                 try:
                     event = json.loads(line)
-                except (json.JSONDecodeError, UnicodeDecodeError):
+                except (ValueError, UnicodeDecodeError):
                     counts["invalid"] += 1
                     continue
                 kind = event.get("type") if isinstance(event, dict) else None
@@ -151,15 +195,30 @@ def _report_progress(output, stopped, started, diagnostic=None, private_values=(
                     counts["unknown"] += 1
                     continue
                 counts[kind] += 1
-                if kind == "step_finish":
-                    part = event.get("part")
-                    reason = part.get("reason") if isinstance(part, dict) else None
-                    last_finish = reason if isinstance(reason, str) and reason in _FINISH_REASONS else "other"
-                elif kind == "tool_use":
+                if kind == "tool_use":
                     tool_counts[_tool_result(event.get("part"))] += 1
                 elif kind == "review_phase":
                     value = event.get("phase")
                     phase = value if isinstance(value, str) and value in ("inspection", "final") else "other"
+                    state = event.get("state")
+                    if phase in ("inspection", "final") and isinstance(state, str) and state in ("end", "failed"):
+                        elapsed = event.get("elapsed_seconds")
+                        if (type(elapsed) not in (int, float) or elapsed < 0
+                                or (type(elapsed) is float and not math.isfinite(elapsed))):
+                            elapsed = None
+                        steps = event.get("steps")
+                        steps = steps if type(steps) is int and steps >= 0 else None
+                        reason = event.get("stop_reason")
+                        reason = (reason if isinstance(reason, str) and reason in _PHASE_STOP_REASONS
+                                  else "unknown")
+                        phases[phase] = {
+                            "state": state, "elapsed_seconds": elapsed,
+                            "steps": steps, "stop_reason": reason,
+                        }
+                        print(f"review runner: phase={phase}; state={state}; "
+                              f"elapsed_seconds={elapsed if elapsed is not None else 'unknown'}; "
+                              f"steps={steps if steps is not None else 'unknown'}; stop_reason={reason}",
+                              flush=True)
                 elif kind == "error":
                     errors.append(_error_detail(event.get("error"), phase, secrets))
             # Only fixed labels reach logs, never arguments, errors, output, or model text.
@@ -175,14 +234,14 @@ def _report_progress(output, stopped, started, diagnostic=None, private_values=(
                 )
             if diagnostic is not None:
                 diagnostic.update(events=dict(counts), tools=dict(tool_counts), phase=phase,
-                                  last_finish=last_finish, stdout_bytes=size,
+                                  phases=dict(phases), stdout_bytes=size,
                                   errors=list(errors), summary_complete=finished)
             if finished:
-                print(f"review runner: final {summary}; phase={phase}; last_finish={last_finish}", flush=True)
+                print(f"review runner: final {summary}; phase={phase}", flush=True)
                 return
             elapsed = int(time.monotonic() - started)
             print(f"review runner: running; elapsed={elapsed}s; stdout={size} bytes (+{size - previous}); "
-                  f"{summary}; phase={phase}; last_finish={last_finish}", flush=True)
+                  f"{summary}; phase={phase}", flush=True)
             previous = size
 
 def _stop_process(process, grace):
@@ -208,7 +267,9 @@ def _stop_process(process, grace):
 
 
 def _write_diagnostic(path, diagnostic):
-    """Persist diagnostics in an owner-private artifact, never the public log."""
+    """Persist owner-private diagnostics with a fixed-label failure reason."""
+    if diagnostic.get("status") == "failed":
+        diagnostic["failure_reason"] = _failure_reason(diagnostic)
     with path.open("w", encoding="utf-8") as output:
         os.fchmod(output.fileno(), 0o600)
         json.dump(diagnostic, output, sort_keys=True)
@@ -216,27 +277,35 @@ def _write_diagnostic(path, diagnostic):
 
 
 
-def checkout_state(checkout):
+def checkout_state(checkout, *, timeout):
     """Snapshot HEAD and all worktree changes for the post-cleanup integrity check."""
-    return (git(checkout, "rev-parse", "--verify", "HEAD"),
-            git(checkout, "status", "--porcelain=v1", "--untracked-files=all"))
+    return (git(checkout, "rev-parse", "--verify", "HEAD", timeout=timeout),
+            git(checkout, "status", "--porcelain=v1", "--untracked-files=all", timeout=timeout))
 
 
-def _validate_artifact_paths(checkout, inputs, artifacts):
-    """Reject resolved artifact paths that overwrite source, inputs, or each other."""
+def _validate_artifact_paths(checkout, inputs, artifacts, *, trees=()):
+    """Reject artifacts inside input trees, path aliases, and existing multiply-linked outputs."""
     seen = set()
     for name, path in artifacts.items():
-        if path == checkout or checkout in path.parents or path in inputs or path in seen:
+        if (any(path == tree or tree in path.parents for tree in (checkout, *trees))
+                or path in inputs or path in seen):
             raise ValueError(f"{name} output must not overwrite the checkout, review inputs, or other artifacts")
+        try:
+            links = path.stat().st_nlink
+        except FileNotFoundError:
+            links = 1
+        if links > 1:
+            raise ValueError(f"{name} output must not have multiple hard links")
         seen.add(path)
 
 
-def run_review(engine, image, checkout, context, events, instructions, config_dir, proxy_image):
+def run_review(engine, image, checkout, context, events, instructions, config_dir, proxy_image,
+               *, reference_material=None):
     """Run credential-separated review with readonly inputs and cleanup-before-integrity checks."""
-    checkout = worktree_root(checkout)
+    checkout = Path(checkout).resolve(strict=True)
     context = Path(context).resolve(strict=True)
     events = Path(events).resolve()
-    # The workflow stages the merged consumer default-branch instruction bundle externally.
+    # Callers stage the merged consumer instruction bundle outside the reviewed checkout.
     instructions = Path(instructions).resolve(strict=True)
     if not instructions.is_file():
         raise ValueError("trusted instruction bundle must be a file")
@@ -250,19 +319,24 @@ def run_review(engine, image, checkout, context, events, instructions, config_di
     for path in config_paths.values():
         if not path.is_file() or checkout in path.parents:
             raise ValueError("trusted configuration must contain files outside the PR checkout")
+    reference_root = None
+    reference_files = None
+    if reference_material is not None:
+        reference_root = Path(reference_material).resolve(strict=True)
+        if reference_root == checkout or checkout in reference_root.parents:
+            raise ValueError("reference material must be outside the PR checkout")
+        entries = references.load(reference_material)
+        if entries:
+            reference_files = reference_root / "files"
     # Read one snapshot so the host and image use the same limits even if files change later.
     configuration = {name: path.read_bytes() for name, path in config_paths.items()}
-    limits = json.loads(configuration["limits.json"])
-    fields = {"inspection_seconds", "finalization_seconds", "execution_overhead_seconds", "termination_grace_seconds"}
-    if (not isinstance(limits, dict) or set(limits) != fields
-            or any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
-                   for value in limits.values())):
-        raise ValueError("limits.json must define positive finite seconds for every execution limit")
+    limits = runtime_limits.parse(configuration["limits.json"])
+    git_timeout = limits["git_command_seconds"]
+    checkout = worktree_root(checkout, timeout=git_timeout)
     policy = load_policy(configuration["credential-proxy.json"])
     kill_grace = limits["termination_grace_seconds"]
     # Reserve termination grace for each phase, plus container startup and phase transitions.
-    execution_seconds = (limits["inspection_seconds"] + limits["finalization_seconds"]
-                         + 2 * kill_grace + limits["execution_overhead_seconds"])
+    execution_seconds = runtime_limits.execution_seconds(limits)
     inputs = {context, instructions, *config_paths.values()}
     if not context.is_file():
         raise ValueError("context must be a file")
@@ -270,13 +344,13 @@ def run_review(engine, image, checkout, context, events, instructions, config_di
     stderr = events.with_suffix(".stderr.log").resolve()
     _validate_artifact_paths(checkout, inputs, {
         "events": events, "diagnostics": diagnostics, "stderr": stderr,
-    })
+    }, trees=(reference_root,) if reference_root is not None else ())
     if not os.environ.get("CSCS_INFERENCE_KEY"):
         raise ValueError("CSCS_INFERENCE_KEY is required")
     executable = shutil.which(engine)
     if executable is None:
         raise ValueError("container engine not found")
-    before = checkout_state(checkout)
+    before = checkout_state(checkout, timeout=git_timeout)
     events.parent.mkdir(parents=True, exist_ok=True)
     # Private host staging permits the unprivileged container UID to read context
     # even when the caller's RUNNER_TEMP files have restrictive owner-only modes.
@@ -286,6 +360,7 @@ def run_review(engine, image, checkout, context, events, instructions, config_di
         proxy = CredentialProxy(
             executable, proxy_image, run_id, staging, policy,
             os.environ["CSCS_INFERENCE_KEY"], started + limits["execution_overhead_seconds"],
+            command_timeout=limits["container_command_seconds"],
         )
         staged_context = Path(staging) / "context.md"
         staged_instructions = Path(staging) / "AGENTS.md"
@@ -311,15 +386,17 @@ def run_review(engine, image, checkout, context, events, instructions, config_di
             "--volume", f"{staged_context}:/input/context.md:ro",
             "--volume", f"{staged_instructions}:/instructions/AGENTS.md:ro",
             "--volume", f"{staged_config}:/opt/reviewer/config/opencode:ro",
-            # Only run-scoped proxy credentials enter the reviewer, never the real inference key.
-            "--env", "CSCS_REVIEW_PROXY_URL", "--env", "CSCS_REVIEW_PROXY_TOKEN", image,
         ]
+        if reference_files is not None:
+            command.extend(["--volume", f"{reference_files}:{REFERENCE_ROOT}:ro"])
+        # Only run-scoped proxy credentials enter the reviewer, never the real inference key.
+        command.extend(["--env", "CSCS_REVIEW_PROXY_URL", "--env", "CSCS_REVIEW_PROXY_TOKEN", image])
         environment = dict(os.environ, CSCS_REVIEW_PROXY_URL=proxy.url,
                            CSCS_REVIEW_PROXY_TOKEN=proxy.token)
         diagnostic = {
             "status": "running", "failure": "none", "exit_code": None,
             "cleanup": "not_needed", "process_cleanup": "not_needed",
-            "events": {}, "tools": {}, "phase": "none", "last_finish": "none",
+            "events": {}, "tools": {}, "phase": "none", "phases": {},
             "stdout_bytes": 0, "summary_complete": False, "elapsed_seconds": 0,
             "proxy_status": "not_started",
             "errors": [],
@@ -333,11 +410,12 @@ def run_review(engine, image, checkout, context, events, instructions, config_di
                 os.fchmod(output.fileno(), 0o600)
                 os.fchmod(errors.fileno(), 0o600)
                 print(f"review runner: starting isolated reviewer; deadline={execution_seconds:g}s; "
-                      f"progress every {_PROGRESS_REPORT_INTERVAL_SECONDS}s "
+                      f"progress every {limits['progress_report_seconds']:g}s "
                       "(byte counts and fixed event/tool summaries only)", flush=True)
                 stopped = threading.Event()
                 reporter = threading.Thread(target=_report_progress,
-                                            args=(output, stopped, started, diagnostic, (proxy.token,)), daemon=True)
+                                            args=(output, stopped, started, limits["progress_report_seconds"],
+                                                  diagnostic, (proxy.token,)), daemon=True)
                 reporter.start()
                 process = None
                 try:
@@ -364,7 +442,8 @@ def run_review(engine, image, checkout, context, events, instructions, config_di
                       f"stdout={os.fstat(output.fileno()).st_size} bytes", flush=True)
             if diagnostic["exit_code"]:
                 diagnostic["failure"] = "reviewer_exit"
-                raise ValueError(f"isolated reviewer failed (exit {diagnostic['exit_code']})")
+                raise ValueError(f"isolated reviewer failed (exit {diagnostic['exit_code']}): "
+                                 + _failure_reason(diagnostic))
             diagnostic["status"] = "success"
         except BaseException as error:
             diagnostic["status"] = "failed"
@@ -388,7 +467,7 @@ def run_review(engine, image, checkout, context, events, instructions, config_di
                 print("review runner: container cleanup failed", file=sys.stderr)
             # Cleanup errors must not skip the source-state check or diagnostic persistence.
             try:
-                if checkout_state(checkout) != before:
+                if checkout_state(checkout, timeout=git_timeout) != before:
                     diagnostic.update(status="failed", failure="checkout_changed")
                     raise ValueError("review changed the source checkout or HEAD")
             except BaseException:
@@ -410,9 +489,10 @@ def main(argv=None):
     parser.add_argument("--proxy-image", required=True, help="digest-pinned credential proxy image")
     parser.add_argument("--checkout", required=True)
     parser.add_argument("--context", required=True)
-    parser.add_argument("--instructions", required=True, help="externally staged consumer default-branch instructions")
+    parser.add_argument("--instructions", required=True, help="externally staged consumer instructions")
     parser.add_argument("--config", required=True, help="trusted reviewer configuration directory outside the PR checkout")
     parser.add_argument("--events", required=True)
+    parser.add_argument("--references", help="prepared read-only reference bundle outside the PR checkout")
     args = parser.parse_args(argv)
 
     def interrupted(signum, frame):
@@ -422,7 +502,7 @@ def main(argv=None):
     previous_handler = signal.signal(signal.SIGTERM, interrupted)
     try:
         run_review(args.engine, args.image, args.checkout, args.context, args.events,
-                   args.instructions, args.config, args.proxy_image)
+                   args.instructions, args.config, args.proxy_image, reference_material=args.references)
     except (OSError, ValueError) as error:
         parser.exit(1, f"review runner: {error}\n")
     except KeyboardInterrupt:

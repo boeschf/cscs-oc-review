@@ -37,10 +37,10 @@ Preparation rejects existing tags and releases, but does not enforce increasing 
 2. Wait for the latest matching `checks.yml` **push** run to succeed for that exact SHA on the upstream default branch.
    PR runs, fork runs, and other branches or commits do not qualify.
 3. Run **Actions → Prepare release → Run workflow** on that branch.
-   The workflow reads `VERSION`, rejects reused versions including drafts, generates web-disabled and web-enabled callers, and actionlints both without repeating source suites.
-4. The workflow generates change notes, reserves the version tag at the dispatch SHA, creates a draft, and uploads the validated files unchanged as `cscs-review.yml` and `cscs-review-web.yml`.
-   Notes include version-specific download links, source provenance, the qualifying checks link, and both image pins.
-5. Inspect the notes and both assets, then manually publish the draft and mark it as latest.
+   The workflow reads `VERSION`, rejects reused versions including drafts, generates the generic caller, and actionlints it without repeating source suites.
+4. The workflow generates change notes, reserves the version tag at the dispatch SHA, creates a draft, and uploads the validated file unchanged as `cscs-review.yml`.
+   Notes include its version-specific download link, source provenance, the qualifying checks link, and both image pins.
+5. Inspect the notes and asset, then manually publish the draft and mark it as latest.
 
 Preparation uses repository-scoped `GITHUB_TOKEN` with `contents: write` and `actions: read`, without a PAT or inference key.
 It does not build images, commit generated files, or publish the release.
@@ -58,8 +58,9 @@ uv run --python 3.12 --with-requirements tools/requirements.txt python -m tools.
 ```
 
 The generator prints YAML without modifying repositories, calling GitHub, or installing workflows.
-It rejects branches, tags, abbreviated SHAs, and GitHub expressions in literal instruction paths.
-Add `--allow-web` or `--review-instructions-path docs/review.md` for optional inputs.
+It rejects branches, tags, abbreviated SHAs, and GitHub expressions in literal config paths.
+Use `--config-path rules/review.yml` to require a custom default-branch configuration file instead of discovering the optional default.
+See [review configuration](../README.md#review-configuration) for settings, instruction files, and reference snapshots.
 `--release-version` adds only a comment; the SHA selects executable code.
 
 ## Post-release maintenance
@@ -69,9 +70,10 @@ It loads trusted helpers from the current default branch and performs no inferen
 [tools/post_release.py](../tools/post_release.py) opens `maintenance/post-release-vX.Y.Z` against that branch and can change only:
 
 - `VERSION`: advance from published `X.Y.Z` to `X.Y.(Z+1)` for development.
-- `.github/workflows/cscs-review.yml`: install the published `cscs-review-web.yml` asset unchanged, pinning its released full SHA and enabling web tools.
+- `.github/workflows/cscs-review.yml`: install the published `cscs-review.yml` asset unchanged, pinning its released full SHA and using default consumer configuration discovery.
 
 An already identical caller needs no new commit entry.
+The repository's own consumer configuration, including `allow-web`, is maintained separately by maintainers and is never edited by the bot.
 Subscriber installation and upgrades remain manual; see the [consumer guide](../README.md#consumer-setup).
 A maintainer reviews and merges the maintenance PR after normal CI.
 There is no automatic merge or modification of the published release.
@@ -80,11 +82,18 @@ The workflow uses variable `POST_RELEASE_APP_CLIENT_ID` and secret `POST_RELEASE
 The token is revoked after the job, and the App bot creates the maintenance commit and PR.
 App credentials are never forwarded to review jobs or inference.
 
+### One-time generic caller cutover
+
+Before the first new-style release, a maintainer must replace the installed caller with the new generic caller generated from a new source SHA that is already public.
+That SHA must contain the `config-path` workflow API; the old published release cannot accept the new input.
+Merge the caller and separately maintained consumer YAML configuration before publishing the first release using this API.
+Post-release validation accepts only the canonical generic caller with default configuration discovery; it has no legacy validator fallback.
+
 ### Validation and reruns
 
 Preparation rejects tag/source-version mismatches, released commits outside default-branch ancestry, caller downgrades, and missing or invalid assets.
 A new PR requires the current default-branch `VERSION` to equal the released version.
-The asset must match the released SHA and web-enabled caller setting; it is validated as data and never executed.
+The asset must match the released SHA and canonical generic caller with default configuration discovery; it is validated as data and never executed.
 Authenticated GitHub requests reject redirects; public release downloads carry no credentials and accept HTTPS redirects only.
 
 Reruns find PR history by the deterministic branch even after branch deletion.

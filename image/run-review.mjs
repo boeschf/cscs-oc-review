@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { constants } from 'node:os';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
+import { performance } from 'node:perf_hooks';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -35,6 +36,7 @@ async function emit(line) {
 // Run one bounded CLI phase, enforcing session continuity and stopping all descendants.
 async function phase(name, agent, prompt, session, budget, control) {
   if (control.interrupted) throw new Error('Review interrupted');
+  const started = performance.now();
   // Emit runner-owned boundaries with the session learned during this phase.
   const marker = (state, extra = {}) => emit(JSON.stringify({
     type: 'review_phase', phase: name, state, ...(session ? { sessionID: session } : {}), ...extra,
@@ -60,6 +62,7 @@ async function phase(name, agent, prompt, session, budget, control) {
   let startupError;
   // Keep startup failure details while awaiting the close event for cleanup.
   child.once('error', error => { startupError = error; });
+  // Observe close only after the CLI and its output streams have finished.
   const closed = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
   let inspected = false;
   let lastFinish;
@@ -71,61 +74,81 @@ async function phase(name, agent, prompt, session, budget, control) {
     console.error(`review phases: ${name} deadline reached; stopping OpenCode`);
     stop('SIGTERM');
   }, budget.timeoutMs);
+  let failure;
   try {
-    for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
-      if (!line.trim()) continue;
-      let event;
-      try {
-        event = JSON.parse(line);
-      } catch {
-        throw new Error(`${name} emitted invalid JSON`);
+    try {
+      for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
+        if (!line.trim()) continue;
+        let event;
+        try {
+          event = JSON.parse(line);
+        } catch {
+          throw new Error(`${name} emitted invalid JSON`);
+        }
+        if (!event || typeof event !== 'object' || typeof event.type !== 'string') {
+          throw new Error(`${name} emitted an invalid event`);
+        }
+        // Phase boundaries belong to this runner, never to the model or CLI output.
+        if (event.type === 'review_phase') throw new Error(`${name} emitted an unexpected phase marker`);
+        // A controlled deadline can make the CLI emit an abort error.
+        // Do not put that error into the publishable event stream; the terminal
+        // marker records the deadline and, when permitted, incomplete inspection.
+        if (event.type === 'error' && expired) continue;
+        await emit(line);
+        if (event.type === 'error') throw new Error(`${name} reported an error`);
+        if (typeof event.sessionID !== 'string' || !event.sessionID) {
+          throw new Error(`${name} emitted an event without a session`);
+        }
+        session ??= event.sessionID;
+        if (event.sessionID !== session) throw new Error(`${name} changed the review session`);
+        inspected ||= successfulInspection(event);
+        if (event.type === 'step_finish') lastFinish = event.part?.reason;
+        if (event.type === 'step_start') {
+          steps++;
+          // A continued iteration supersedes the preceding iteration's finish reason.
+          lastFinish = undefined;
+        }
+        // Permissions remove tools from finalization; reject any violation rather than publishing it.
+        if (name === 'final' && event.type === 'tool_use') {
+          throw new Error('Finalization attempted to use a tool');
+        }
       }
-      if (!event || typeof event !== 'object' || typeof event.type !== 'string') {
-        throw new Error(`${name} emitted an invalid event`);
-      }
-      // Phase boundaries belong to this runner, never to the model or CLI output.
-      if (event.type === 'review_phase') throw new Error(`${name} emitted an unexpected phase marker`);
-      // A controlled deadline can make the CLI emit an abort error.
-      // Do not put that error into the publishable event stream; the phase end
-      // marker records incomplete inspection and the deadline is logged above.
-      if (event.type === 'error' && expired) continue;
-      await emit(line);
-      if (event.type === 'error') throw new Error(`${name} reported an error`);
-      if (typeof event.sessionID !== 'string' || !event.sessionID) {
-        throw new Error(`${name} emitted an event without a session`);
-      }
-      session ??= event.sessionID;
-      if (event.sessionID !== session) throw new Error(`${name} changed the review session`);
-      inspected ||= successfulInspection(event);
-      if (event.type === 'step_finish') lastFinish = event.part?.reason;
-      if (event.type === 'step_start') steps++;
-      // Permissions remove tools from finalization; reject any violation rather than publishing it.
-      if (name === 'final' && event.type === 'tool_use') {
-        throw new Error('Finalization attempted to use a tool');
-      }
+      const result = await closed;
+      if (startupError) throw new Error(`${name} could not start OpenCode (${startupError.code})`);
+      if (control.interrupted) throw new Error('Review interrupted');
+      if (expired && name === 'final') throw new Error('Finalization exceeded its deadline');
+      if (!expired && result.code !== 0) throw new Error(`${name} failed (${result.signal || result.code})`);
+      if (!session) throw new Error(`${name} produced no session`);
+      // Text copied from the supplied context is not evidence that inspection took place.
+      if (name === 'inspection' && !inspected) throw new Error('Inspection completed without a successful inspection tool call');
+    } finally {
+      clearTimeout(deadline);
+      stop('SIGTERM');
+      await closed;
+      // Remove descendants even if the CLI exited before its server or tools.
+      stopGroup(child, 'SIGKILL');
+      clearTimeout(escalation);
+      control.stop = undefined;
     }
-    const result = await closed;
-    if (startupError) throw new Error(`${name} could not start OpenCode (${startupError.code})`);
-    if (control.interrupted) throw new Error('Review interrupted');
-    if (expired && name === 'final') throw new Error('Finalization exceeded its deadline');
-    if (!expired && result.code !== 0) throw new Error(`${name} failed (${result.signal || result.code})`);
-    if (!session) throw new Error(`${name} produced no session`);
-    // Text copied from the supplied context is not evidence that inspection took place.
-    if (name === 'inspection' && !inspected) throw new Error('Inspection completed without a successful inspection tool call');
-    // At the iteration cap OpenCode emits its own summary, not proof of full coverage.
-    const incomplete = name === 'inspection' &&
-      (expired || lastFinish === 'length' || steps >= budget.steps);
-    await marker('end', incomplete ? { incomplete: true } : {});
-    return { session, incomplete };
-  } finally {
-    clearTimeout(deadline);
-    stop('SIGTERM');
-    await closed;
-    // Remove descendants even if the CLI exited before its server or tools.
-    stopGroup(child, 'SIGKILL');
-    clearTimeout(escalation);
-    control.stop = undefined;
+  } catch (error) {
+    failure = error;
   }
+  // Cancellation can arrive during cleanup, even after the CLI exits normally.
+  if (control.interrupted) failure ??= new Error('Review interrupted');
+  // Failure never authorizes publication, even when partial final text was emitted.
+  // A normal CLI exit does not prove that inspection covered every relevant file.
+  const stopReason = control.interrupted ? 'interrupted' : expired ? 'time_limit' :
+    failure ? 'error' : lastFinish === 'length' ? 'output_limit' :
+    steps >= budget.steps ? 'iteration_limit' : 'normal_exit';
+  // Inspection capped by time, iterations, or output can finalize only the evidence already gathered.
+  const incomplete = !failure && name === 'inspection' && stopReason !== 'normal_exit';
+  await marker(failure ? 'failed' : 'end', {
+    elapsed_seconds: Math.round(performance.now() - started) / 1000,
+    steps, stop_reason: stopReason,
+    ...(incomplete ? { incomplete: true } : {}),
+  });
+  if (failure) throw failure;
+  return { session, incomplete };
 }
 
 // Inspect mounted inputs, then finalize in the same session without tool access.
@@ -165,7 +188,7 @@ export async function runReview() {
       'Begin finalization under the reviewer policy below and return only the final review body. ' +
       (incomplete ? 'Inspection was cut short; apply the policy for incomplete coverage. ' : '') +
       `\n\n${policy}`,
-      session, { timeoutMs: finalMs, killGraceMs }, control);
+      session, { timeoutMs: finalMs, killGraceMs, steps: config.agents['review-finalizer'].steps }, control);
   } catch (error) {
     if (control.interrupted) error.exitCode = 128 + constants.signals[control.interrupted];
     throw error;

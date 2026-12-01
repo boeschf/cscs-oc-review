@@ -1,5 +1,6 @@
 """Resolve review-agent permissions with an explicitly supplied OpenCode CLI; no inference."""
 
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import subprocess
 
 import pytest
 
+from common.limits import load
 from host import runtime_config
 from tests.host.helpers import TRUSTED_ROOT
 
@@ -25,7 +27,8 @@ def effective_permissions(binary, directory, allow_web):
     home = directory / "home"
     home.mkdir()
     config_directory = home / "config/opencode"
-    runtime_config.stage(TRUSTED_ROOT / "config", config_directory, allow_web=allow_web)
+    runtime_config.stage(TRUSTED_ROOT / "config", config_directory, allow_web=allow_web,
+                         timing=load(), reference_paths=("/references/fixture",))
     config_path = config_directory / "opencode.json"
     config = json.loads(config_path.read_text())
     # Image-only policy files are irrelevant to permission merging and absent on the host.
@@ -45,18 +48,18 @@ def effective_permissions(binary, directory, allow_web):
     return {agent["id"]: agent["permissions"] for agent in json.loads(result.stdout)}
 
 
-def last_effect(permissions, action):
-    """Return the last global-resource rule matching the action, including wildcard actions."""
+def last_effect(permissions, action, resource="*"):
+    """Return the last rule matching a concrete action and resource."""
     effect = None
     for rule in permissions:
-        if rule["action"] in (action, "*") and rule["resource"] == "*":
+        if fnmatchcase(action, rule["action"]) and fnmatchcase(resource, rule["resource"]):
             effect = rule["effect"]
     return effect
 
 
 @pytest.mark.parametrize("allow_web", [False, True])
-def test_review_agents_keep_effective_web_and_edit_policy(opencode_binary, tmp_path, allow_web):
-    """Require global edit/web denies to survive agent merging and keep finalization tool-free."""
+def test_review_agents_keep_effective_policy(opencode_binary, tmp_path, allow_web):
+    """Keep web/edit controls, scope reference access, and deny every finalizer tool."""
     permissions = effective_permissions(opencode_binary, tmp_path, allow_web)
     for name in ("grumpy-reviewer", "review-finalizer"):
         assert last_effect(permissions[name], "edit") == "deny", name
@@ -65,3 +68,9 @@ def test_review_agents_keep_effective_web_and_edit_policy(opencode_binary, tmp_p
             assert last_effect(permissions[name], action) == expected, (name, action)
     for action in ("read", "shell", "execute"):
         assert last_effect(permissions["review-finalizer"], action) == "deny", action
+    for resource in ("/references/fixture", "/references/fixture/schema.txt",
+                     "/references/fixture/nested/schema.txt"):
+        assert last_effect(permissions["grumpy-reviewer"], "external_directory", resource) == "allow"
+        assert last_effect(permissions["review-finalizer"], "external_directory", resource) == "deny"
+    for resource in ("/references", "/references/fixture-other", "/references/unlisted"):
+        assert last_effect(permissions["grumpy-reviewer"], "external_directory", resource) != "allow"

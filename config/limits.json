@@ -2,5 +2,12 @@
   "inspection_seconds": 1200,
   "finalization_seconds": 300,
   "execution_overhead_seconds": 110,
-  "termination_grace_seconds": 5
+  "termination_grace_seconds": 5,
+  "reference_preparation_seconds": 180,
+  "git_command_seconds": 120,
+  "provider_header_seconds": 240,
+  "provider_chunk_seconds": 240,
+  "container_command_seconds": 30,
+  "github_request_seconds": 60,
+  "progress_report_seconds": 30
 }

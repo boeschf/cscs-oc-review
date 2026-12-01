@@ -21,7 +21,7 @@ REVIEWER_IMAGE_REPOSITORY = "ghcr.io/eth-cscs/cscs-oc-review/opencode-review"
 PROXY_IMAGE_REPOSITORY = "docker.io/library/caddy"
 REVIEWER_IMAGE = REVIEWER_IMAGE_REPOSITORY + "@sha256:" + "b" * 64
 PROXY_IMAGE = PROXY_IMAGE_REPOSITORY + "@sha256:" + "c" * 64
-CALLER_FILES = ("cscs-review.yml", "cscs-review-web.yml")
+CALLER_FILE = "cscs-review.yml"
 
 
 def successful_run(**changes):
@@ -92,7 +92,7 @@ class GitHub(RecordedGitHub):
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
             assert set(query) == {"name"}
             filename, = query["name"]
-            assert filename in CALLER_FILES
+            assert filename == CALLER_FILE
             if filename in self.upload_errors:
                 raise self.upload_errors[filename]
             return copy.deepcopy(self.upload_responses.get(filename, {
@@ -334,7 +334,7 @@ def test_image_pin_requires_exact_digest_not_tag_or_malformed_digest(repository,
     ("CREDENTIAL_PROXY_IMAGE", "docker.io/library/caddy/extra@sha256:" + "b" * 64),
 ])
 def test_prepare_requires_both_pins_from_their_approved_repositories(source, variable, pin):
-    """Validate each image independently before writing either caller variant."""
+    """Validate each image independently before writing the generic caller."""
     worker = source / ".github/workflows/review-worker.yml"
     data = yaml.safe_load(worker.read_text(encoding="utf-8"))
     environment = data["jobs"]["review"]["env"]
@@ -353,8 +353,8 @@ def test_prepare_requires_both_pins_from_their_approved_repositories(source, var
 
 
 @pytest.mark.parametrize("version", ["0.0.0", "12.30.40"])
-def test_prepare_then_create_pins_draft_and_both_caller_variants(source, version):
-    """Publish both captured caller byte streams with exact source and image provenance."""
+def test_prepare_then_create_pins_draft_and_generic_caller(source, version):
+    """Upload captured caller bytes with exact source and image provenance."""
     (source / "VERSION").write_text(version + "\n", encoding="utf-8")
     api = GitHub()
     output = source / "prepared"
@@ -366,7 +366,8 @@ def test_prepare_then_create_pins_draft_and_both_caller_variants(source, version
     assert metadata["proxy_image"] == PROXY_IMAGE
     assert json.loads((output / "metadata.json").read_text(encoding="utf-8")) == metadata
     assert not api.writes
-    prepared = {filename: (output / filename).read_bytes() for filename in CALLER_FILES}
+    assert {path.name for path in output.iterdir()} == {CALLER_FILE, "metadata.json"}
+    prepared = (output / CALLER_FILE).read_bytes()
     # Creation must use the already validated files, not regenerate from source.
     (source / "VERSION").write_text("99.99.99\n", encoding="utf-8")
 
@@ -395,28 +396,21 @@ def test_prepare_then_create_pins_draft_and_both_caller_variants(source, version
     assert ".github/workflows/cscs-review.yml" in notes
     assert "CSCS_INFERENCE_KEY" in notes
     assert "Generated changes from merged pull requests." in notes
-    assert len(uploaded) == 2
-    callers = []
-    for upload, filename, allow_web in zip(uploaded, CALLER_FILES, (False, True)):
-        path, content = upload
-        assert path == f"/repos/{REPOSITORY}/releases/123/assets?name={filename}"
-        assert isinstance(content, bytes)
-        assert content == prepared[filename]
-        assert content == (output / filename).read_bytes()
-        assert f"https://github.com/{REPOSITORY}/releases/download/v{version}/{filename}" in notes
-        assert content.decode("utf-8") not in notes
-        caller = yaml.safe_load(content)
-        callers.append(caller)
-        job = caller["jobs"]["review"]
-        assert job["uses"] == f"{REPOSITORY}/.github/workflows/review.yml@{REVISION}"
-        assert job.get("with", {}).get("allow-web", False) is allow_web
-        assert job["secrets"] == {"CSCS_INFERENCE_KEY": "${{ secrets.CSCS_INFERENCE_KEY }}"}
-        assert caller["permissions"] == {"contents": "read", "pull-requests": "write"}
+    assert len(uploaded) == 1
+    path, content = uploaded[0]
+    assert path == f"/repos/{REPOSITORY}/releases/123/assets?name={CALLER_FILE}"
+    assert isinstance(content, bytes)
+    assert content == prepared == (output / CALLER_FILE).read_bytes()
+    assert f"https://github.com/{REPOSITORY}/releases/download/v{version}/{CALLER_FILE}" in notes
+    assert content.decode("utf-8") not in notes
+    caller = yaml.safe_load(content)
+    job = caller["jobs"]["review"]
+    assert job["uses"] == f"{REPOSITORY}/.github/workflows/review.yml@{REVISION}"
+    assert "with" not in job
+    assert job["secrets"] == {"CSCS_INFERENCE_KEY": "${{ secrets.CSCS_INFERENCE_KEY }}"}
+    assert caller["permissions"] == {"contents": "read", "pull-requests": "write"}
     assert "```yaml" not in notes
     assert "/releases/latest/" not in notes
-    assert "with" not in callers[0]["jobs"]["review"]
-    assert callers[1]["jobs"]["review"].pop("with") == {"allow-web": True}
-    assert callers[0] == callers[1]
 
 
 @pytest.mark.parametrize("field", ["reviewer_image", "proxy_image"])
@@ -469,11 +463,10 @@ def test_draft_creation_failure_after_tag_reservation_propagates_without_cleanup
     assert (output / "release-notes.md").exists()
 
 
-@pytest.mark.parametrize("filename", CALLER_FILES)
-def test_missing_local_caller_prevents_all_remote_writes(prepared_release, filename):
-    """Read both validated caller files before making any remote request."""
+def test_missing_local_caller_prevents_all_remote_writes(prepared_release):
+    """Read the validated caller file before making any remote request."""
     api, output = prepared_release
-    (output / filename).unlink()
+    (output / CALLER_FILE).unlink()
     api.calls.clear()
 
     with pytest.raises(FileNotFoundError):
@@ -483,12 +476,11 @@ def test_missing_local_caller_prevents_all_remote_writes(prepared_release, filen
     assert not (output / "release-notes.md").exists()
 
 
-@pytest.mark.parametrize("upload_index", [0, 1])
 @pytest.mark.parametrize("error", [http_error(503), urllib.error.URLError("upload disconnected")])
-def test_upload_failure_stops_without_return_retry_cleanup_or_publication(prepared_release, upload_index, error):
+def test_upload_failure_stops_without_return_retry_cleanup_or_publication(prepared_release, error):
     """Stop at the failed upload without retrying, cleaning up, or publishing the draft."""
     api, output = prepared_release
-    api.upload_errors[CALLER_FILES[upload_index]] = error
+    api.upload_errors[CALLER_FILE] = error
 
     with pytest.raises(type(error)) as caught:
         release.create_draft(output, api, upload=api)
@@ -498,27 +490,24 @@ def test_upload_failure_stops_without_return_retry_cleanup_or_publication(prepar
         f"/repos/{REPOSITORY}/releases/generate-notes",
         f"/repos/{REPOSITORY}/git/refs",
         f"/repos/{REPOSITORY}/releases",
-        *(f"/repos/{REPOSITORY}/releases/123/assets?name={filename}"
-          for filename in CALLER_FILES[:upload_index + 1]),
+        f"/repos/{REPOSITORY}/releases/123/assets?name={CALLER_FILE}",
     ]
     assert api.calls[-1] == api.uploads[-1]
     assert api.writes[2][1]["draft"] is True
     assert (output / "release-notes.md").exists()
-    for filename in CALLER_FILES:
-        assert (output / filename).is_file()
+    assert (output / CALLER_FILE).is_file()
 
 
-@pytest.mark.parametrize("upload_index", [0, 1])
 @pytest.mark.parametrize("field,value", [
     (None, None),
     ("state", None), ("name", None), ("size", None),
     ("state", "starter"), ("name", "wrong.yml"),
     ("size", 0), ("size", 10**9), ("size", "123"),
 ])
-def test_incomplete_or_mismatched_upload_metadata_stops_creation(prepared_release, upload_index, field, value):
+def test_incomplete_or_mismatched_upload_metadata_stops_creation(prepared_release, field, value):
     """Require exact uploaded asset identity and byte count before reporting success."""
     api, output = prepared_release
-    filename = CALLER_FILES[upload_index]
+    filename = CALLER_FILE
     response = {"state": "uploaded", "name": filename, "size": (output / filename).stat().st_size}
     if field is None:
         response = {}
@@ -535,8 +524,7 @@ def test_incomplete_or_mismatched_upload_metadata_stops_creation(prepared_releas
         f"/repos/{REPOSITORY}/releases/generate-notes",
         f"/repos/{REPOSITORY}/git/refs",
         f"/repos/{REPOSITORY}/releases",
-        *(f"/repos/{REPOSITORY}/releases/123/assets?name={name}"
-          for name in CALLER_FILES[:upload_index + 1]),
+        f"/repos/{REPOSITORY}/releases/123/assets?name={CALLER_FILE}",
     ]
     assert api.calls[-1] == api.uploads[-1]
     assert api.writes[2][1]["draft"] is True
@@ -571,3 +559,43 @@ def test_unidentified_or_non_draft_response_is_rejected_before_uploads(prepared_
     ]
     assert api.calls[-1] == api.writes[-1]
     assert api.writes[-1][1]["draft"] is True
+
+
+@pytest.mark.parametrize("command", ["prepare", "create"])
+def test_main_binds_one_timing_snapshot(monkeypatch, tmp_path, command):
+    """Bind release API and upload transports from one explicit timing snapshot."""
+    loads = []
+    calls = []
+
+    def load():
+        loads.append(True)
+        return {"github_request_seconds": 19}
+
+    def api(path, *, timeout):
+        calls.append(("api", path, timeout))
+
+    def upload(path, content, *, timeout):
+        calls.append(("upload", path, content, timeout))
+
+    def prepare(repository, revision, ref, output, api):
+        api("/prepare")
+        return {"tag": "v1.2.3", "revision": revision}
+
+    def create(output, api, *, upload):
+        api("/create")
+        upload("/asset", b"caller")
+        return "https://example.invalid/draft"
+
+    monkeypatch.setattr(release.limits, "load", load)
+    monkeypatch.setattr(release, "github_api", api)
+    monkeypatch.setattr(release, "upload_asset", upload)
+    monkeypatch.setattr(release, "prepare", prepare)
+    monkeypatch.setattr(release, "create_draft", create)
+    args = [command, "--output", str(tmp_path)]
+    if command == "prepare":
+        args += ["--repository", REPOSITORY, "--revision", REVISION, "--ref", "refs/heads/main"]
+    release.main(args)
+    assert loads == [True]
+    assert calls == ([("api", "/prepare", 19)] if command == "prepare" else [
+        ("api", "/create", 19), ("upload", "/asset", b"caller", 19),
+    ])
