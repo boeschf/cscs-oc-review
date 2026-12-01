@@ -21,8 +21,10 @@ fail() {
 }
 
 download_checked() {
-    # Verify each pinned HTTPS artifact before executing or extracting its contents.
+    # Retry from the release URL, not an expired signed redirect; verify bytes afterward.
     curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+        --retry 3 --retry-all-errors --retry-delay 2 --retry-max-time 60 \
+        --header 'Cache-Control: no-cache' \
         --connect-timeout 20 --max-time 180 "$1" --output "$3"
     printf '%s  %s\n' "$2" "$3" | sha256sum --check
 }
